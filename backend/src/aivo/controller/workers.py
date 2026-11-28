@@ -48,10 +48,27 @@ async def worker_session(
         await _end(s, row, row.idle_since or row.last_contact_at or now)  # the old run of this worker id
         row = None
     if row is None:
+        # The same worker process whose record aivo closed already: it waited past "keep a GPU waiting", and RunPod
+        # kept it (or brought it back) for this job. Billed again from now: its earlier time is on the closed record.
+        again = (
+            await s.execute(
+                select(Instance.id)
+                .where(
+                    Instance.provider == "runpod",
+                    Instance.provider_instance_id == info.worker_id[:64],
+                    Instance.state == "destroyed",
+                    Instance.create_accepted_at.between(started - timedelta(seconds=5), started + timedelta(seconds=5)),
+                )
+                .limit(1)
+            )
+        ).first()
+        begun = now if again else started
         gpu_name = (info.gpu.name if info.gpu else None) or (endpoint.gpu_name if endpoint else "GPU")
+        rid = uuid.uuid4()
         row = Instance(
-            id=uuid.uuid4(),
-            name=f"{info.worker_id[:50]}-{int(info.started_at)}"[:80],
+            id=rid,
+            # unique per record: a worker id comes back (and, as above, even the same process)
+            name=f"{info.worker_id[:50]}-{int(begun.timestamp())}-{rid.hex[:6]}",
             provider="runpod",
             provider_instance_id=info.worker_id[:64],
             offer_key=f"runpod:{job.gpu_type}:{region}"[:128],
@@ -64,7 +81,7 @@ async def worker_session(
             ram_gb=0,
             price_hourly=endpoint.price_hourly if endpoint else 0,
             state="busy",
-            create_accepted_at=started,
+            create_accepted_at=begun,
             ready_at=now,
             last_contact_at=now,
             endpoint_id=endpoint.id if endpoint else None,

@@ -99,6 +99,7 @@ class FakeRunPod:
         chaos: list[str] | None = None,
         max_workers_total: int = 5,
         flashboot_limit: int | None = None,
+        linger_s: float = 0.0,
         tick_s: float = 0.05,
         progress_every_s: float = 0.2,
     ):
@@ -108,6 +109,8 @@ class FakeRunPod:
         self.workflows: dict[str, Any] = {}  # aivo job id -> the workflow its worker ran (for tests)
         self.max_workers_total = max_workers_total
         self.flashboot_limit = flashboot_limit  # like RunPod plans: FlashBoot on at most this many endpoints
+        # RunPod often keeps a worker (the same process) a while past its idle timeout and gives it the next job
+        self.linger_s = linger_s
         self.tick_s = tick_s
         self.progress_every_s = progress_every_s
         self.endpoints: dict[str, FakeEndpoint] = {}
@@ -321,7 +324,7 @@ class FakeRunPod:
         queued = [j for j in ep.jobs if j.status == "IN_QUEUE"]
         # scale down idle workers (keep the endpoint's minimum)
         for w in list(ep.workers):
-            if w.job is None and w.ready_at <= now and now - w.last_job_end > idle_timeout:
+            if w.job is None and w.ready_at <= now and now - w.last_job_end > idle_timeout + self.linger_s:
                 if len(ep.workers) > int(workers.get("min", 0)):
                     ep.workers.remove(w)
         # start workers for waiting jobs, up to the endpoint's max

@@ -280,3 +280,29 @@ async def test_endpoints_beyond_the_plans_flashboot_limit_go_without_it(env):
         # the next sync leaves it off instead of trying FlashBoot again
         await h.ctx.controller.housekeeping.endpoints.sync()
         assert sorted(e.body["flashboot"] for e in rp.endpoints.values()) == modes
+
+
+async def test_a_worker_that_outlives_its_wait_takes_the_next_creation(env):
+    """Seen on RunPod: after a few creations in a row, the next one failed at /spec with a 500. aivo had closed
+    the record of a worker that waited past "keep a GPU waiting" (RunPod keeps the process a while longer), and
+    when that same worker took the next creation, its new record clashed with the closed one."""
+    from aivo.providers.runpod.fake import FakeRunPod
+
+    rp = FakeRunPod(boot_seconds=env.fake_boot_seconds, job_seconds=env.fake_job_seconds, linger_s=60)
+    async with Harness(env, runpod=rp, settings={"keep_warm_s": 5}) as h:
+        await h.setup_admin()
+        first = await h.wait_job((await h.client.post("/api/v1/jobs", json=IMG)).json()["id"])
+        assert first["state"] == "succeeded", first
+
+        async def closed() -> bool:  # aivo thinks the worker stopped after its 5 s wait
+            return bool(await h.sql("SELECT 1 FROM instances WHERE state = 'destroyed'"))
+
+        await h.wait_for(closed, timeout=20)
+        second = await h.wait_job((await h.client.post("/api/v1/jobs", json=IMG)).json()["id"])
+        assert second["state"] == "succeeded", second
+        workers = await h.sql(
+            "SELECT provider_instance_id, create_accepted_at, destroy_confirmed_at FROM instances ORDER BY created_at"
+        )
+        assert len({w[0] for w in workers}) == 1 and len(workers) == 2, workers  # the same worker, two records
+        # billed again from when it took the second creation, not from its first start (no time counted twice)
+        assert workers[1][1] >= workers[0][2], workers
