@@ -81,7 +81,8 @@ export interface CreateRequest {
 export interface MachineChoice {
   key: string;
   instance_id: string | null;
-  gpu: string;
+  gpu: string; // a GPU size, e.g. "24 GB GPU"
+  gpus: string[]; // the GPU types its workers may get
   gpu_class: string | null;
   vram_gb: number;
   region: string;
@@ -211,10 +212,12 @@ export interface AdminJob {
   finished_at: string | null;
 }
 
-/** One GPU type with its RunPod queue endpoint. */
+/** One GPU size with its RunPod queue endpoint, on several GPU types. */
 export interface GpuEndpoint {
-  gpu_type: string;
-  gpu: string;
+  gpu_type: string; // the size, e.g. "24gb"
+  gpu: string; // e.g. "24 GB GPU"
+  gpus: string[]; // the GPU types its workers may get (empty: an endpoint from before sizes, being removed)
+  max_workers: number | null; // its share of the GPUs at the same time, right now
   gpu_class: string | null;
   vram_gb: number;
   price_hourly: number;
@@ -249,7 +252,8 @@ export interface Worker {
 export interface GpusResponse {
   gpus: GpuEndpoint[];
   workers: Worker[];
-  max_workers_per_gpu: number;
+  max_workers: number; // GPUs at the same time, all sizes together
+  worker_cap: number | null; // RunPod refused more than this lately: the account's limit is lower
   keep_warm_s: number;
   offers_error: string | null;
 }
@@ -308,7 +312,7 @@ export interface RuntimeSettings {
   hard_cap_usd: number;
   overrun_margin_usd: number;
   enabled_models: string[] | null;
-  max_workers_per_gpu: number;
+  max_workers: number;
   keep_warm_s: number;
   gpu_fallback_after_s: number;
   capacity_wait_max_s: number;

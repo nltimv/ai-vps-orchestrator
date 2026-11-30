@@ -32,6 +32,16 @@ class OffersCache:
 
 
 @dataclass
+class EndpointState:
+    """What every EndpointManager of this process shares (the job runner's and housekeeping's)."""
+
+    locks: dict[str, Any] = field(default_factory=dict)  # asyncio.Lock per endpoint, and for sharing workers
+    worker_cap: int | None = None  # RunPod refused more workers than this (its account limit is lower)
+    worker_cap_until: float = 0.0  # then try the setting again (the limit may have been raised)
+    least_max: int = 0  # 1 once RunPod refused an endpoint with no workers allowed
+
+
+@dataclass
 class AppContext:
     env: EnvSettings
     engine: AsyncEngine
@@ -45,6 +55,7 @@ class AppContext:
     offers: OffersCache = field(default_factory=OffersCache)
     controller: Controller | None = None
     oidc: Any = None  # lazily created OIDCClient (caches discovery + signing keys)
+    endpoint_state: EndpointState = field(default_factory=EndpointState)
     _rs_cache: tuple[float, RuntimeSettings] | None = None
     _gpus: GpuCatalog | None = None
 

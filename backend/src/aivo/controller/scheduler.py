@@ -1,8 +1,8 @@
-"""Pick a GPU type for each waiting job and hand it to a job runner (which submits it to RunPod's queue).
+"""Pick a GPU size for each waiting job and hand it to a job runner (which submits it to RunPod's queue).
 
-RunPod's queue does the rest: it starts workers for waiting jobs (up to "workers per GPU type") and gives each
-worker one job at a time. aivo only chooses where a job goes, keeps the budget, and falls back to the next GPU
-type when no worker takes the job in time.
+RunPod's queue does the rest: it starts workers for waiting jobs (up to the size's share of the worker limit),
+on whichever of the size's GPU pools has a GPU free, and gives each worker one job at a time. aivo only chooses
+where a job goes, keeps the budget, and falls back to the next bigger size when no worker takes the job in time.
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ class Scheduler:
         self.app = app
 
     async def plan_once(self) -> list[uuid.UUID]:
-        """Jobs that got a GPU type; the caller starts their runners after commit."""
+        """Jobs that got a GPU size; the caller starts their runners after commit."""
         app = self.app
         rs = await app.runtime(fresh=True)
         try:

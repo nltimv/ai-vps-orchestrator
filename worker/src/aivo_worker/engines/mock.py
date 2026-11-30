@@ -26,8 +26,17 @@ from aivo_worker.logbuf import LogBuffer
 class MockEngine:
     name = "mock"
 
-    def __init__(self, job_seconds: float = 2.0, *, fail_next: str | None = None, seen: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        job_seconds: float = 2.0,
+        *,
+        fail_next: str | None = None,
+        seen: dict[str, Any] | None = None,
+        gpu_name: str = "Mock GPU",
+        gpu_vram_gb: float = 48.0,
+    ):
         self.job_seconds = job_seconds
+        self.gpu_name, self.gpu_vram_gb = gpu_name, gpu_vram_gb  # the GPU it says it runs on (simulated RunPod)
         self.seen = seen  # job id -> the workflow it ran (for tests of the simulated cloud)
         self.fail_next = fail_next  # chaos hook: "oom" | "engine"
         self.rewrite_reply: str | None = None  # chaos hook: what the language model says instead
@@ -61,7 +70,7 @@ class MockEngine:
         self._ready = False
 
     def gpu(self) -> GpuInfo | None:
-        return GpuInfo(name="Mock GPU", vram_total_gb=48.0, vram_free_gb=40.0)
+        return GpuInfo(name=self.gpu_name, vram_total_gb=self.gpu_vram_gb, vram_free_gb=self.gpu_vram_gb - 8)
 
     async def cancel(self) -> None:
         self._cancel.set()

@@ -1,9 +1,10 @@
 # ai-vps-orchestrator (aivo)
 
 Create **images, videos and music with open AI models** on **RunPod Serverless** GPUs that run
-**only while there is work**. Each GPU type has a queue on RunPod: when someone presses *Create*,
-the job goes into the best-fitting GPU's queue, RunPod starts a worker, the worker delivers the result
-straight back to aivo, and stops shortly after. You pay per second of GPU work, nothing in between.
+**only while there is work**. Each GPU size (24 GB, 48 GB, 80 GB+) has a queue on RunPod: when someone
+presses *Create*, the job goes into the best-fitting size's queue, RunPod starts a worker on whichever of
+its GPUs is free, the worker delivers the result straight back to aivo, and stops shortly after. You pay
+per second of GPU work, nothing in between.
 
 - **Friendly dashboard**: describe what you want, pick a style, shape, quality and length.
   No samplers, steps or other jargon. You see a cost and wait estimate before you start.
@@ -11,12 +12,13 @@ straight back to aivo, and stops shortly after. You pay per second of GPU work, 
   creation of its own, with favorites, collections and endless scrolling. Nobody else sees it, admins
   included. Creations never stay at RunPod: workers upload them to aivo, which encrypts them right away.
   RunPod's job queue only ever sees a one-time ticket.
-- **Automatic GPU choice**: RunPod's GPU types are ranked by suitability (enough memory but not
-  overkill, price, availability, a GPU of that type already on). When no GPU of a type becomes free in
-  time, the job moves to the next type. You can also pick a GPU by hand.
-- **RunPod runs the workers**: one queue endpoint per GPU type, created on first use. RunPod starts
-  workers for waiting jobs (up to your limit per type), reuses a worker for the next job while it waits,
-  and stops it after a short wait. An idle endpoint costs nothing.
+- **Automatic GPU choice**: the GPU sizes are ranked by suitability (enough memory but not overkill,
+  price, availability, a GPU of that size already on). When no GPU of a size becomes free in time, the
+  job moves to the next bigger size. You can also pick a size by hand.
+- **RunPod runs the workers**: three queue endpoints, one per GPU size, created on first use. RunPod
+  starts workers for waiting jobs, reuses a worker for the next job while it waits, and stops it after a
+  short wait. Your account's worker limit is shared by the sizes as creations need them. An idle endpoint
+  costs nothing.
 - **Safety nets against surprise bills**: monthly spending limits with per-job reservations, a time
   limit per creation, workers that stop on their own, and cleanup of endpoints aivo no longer uses.
 - **Sign in with your own SSO** (OpenID Connect: Keycloak, Authentik, Entra ID, Google, …), with
@@ -26,7 +28,7 @@ straight back to aivo, and stops shortly after. You pay per second of GPU work, 
 ```
 Browser ─► frontend (React) ─► backend API ──► Postgres
                                  ▲   │          encrypted media volume  ◄── the only place creations are kept
-                                 │   └─ controller ──► RunPod API: queue endpoint per GPU type, job = ticket
+                                 │   └─ controller ──► RunPod API: queue endpoint per GPU size, job = ticket
                                  │                                    │
                                  └── HTTPS, one-time ticket ◄──── RunPod worker → ComfyUI
                                      (fetch job, progress, upload results)
@@ -136,10 +138,12 @@ real Postgres:
 
 - **Crypto**: tampering, truncation, Range reads and key rotation.
 - **The suitability scorer**: golden and property tests.
-- **The RunPod client**: request paths and errors (mocked HTTP), and the endpoint aivo creates per GPU type.
+- **The RunPod client**: request paths and errors (mocked HTTP), the endpoint aivo creates per GPU size,
+  and how the worker limit is shared.
 - **The ComfyUI engine**: against a fake ComfyUI.
-- **The full stack**: tickets, one endpoint per GPU type, workers reused and stopped, parallel jobs,
-  falling back to the next GPU type, a crashed worker, out-of-memory retry, cancelling, budget races,
+- **The full stack**: tickets, one endpoint per GPU size, workers reused and stopped, parallel jobs
+  sharing the worker limit, falling back to a bigger size, a crashed worker, out-of-memory retry,
+  cancelling, budget races,
   restart recovery, lease fencing, adult-content rules and data residency.
 
 ## Status

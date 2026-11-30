@@ -77,14 +77,13 @@ class Context:
     preference: str = "balanced"
     allowed_regions: frozenset[str] = frozenset()
     preferred_regions: frozenset[str] = frozenset()
-    denied_sizes: frozenset[str] = frozenset()
     max_price_hourly: float = 10.0
     max_gpu_count: int = 1
     idle_timeout_s: float = 600
     min_billing_s: float = 300
     # RunPod Serverless: waiting in the queue is not billed (the worker's start-up is: part of t_create)
     create_unbilled: bool = False
-    warm_sizes: frozenset[str] = frozenset()  # GPU types with a worker up (no cold start)
+    warm_sizes: frozenset[str] = frozenset()  # GPU sizes with a worker up (no cold start)
     tail_share: float = 0.5
     allow_new: bool = True  # False when max_instances reached / budget locked
     estimator: Estimator = field(default_factory=Estimator)
@@ -183,7 +182,7 @@ def rank(req: Request, offers: Iterable[GpuOffer], live: Iterable[LiveInstance],
     def common(offer: GpuOffer) -> bool:
         if ctx.allowed_regions and offer.region not in ctx.allowed_regions:
             return False
-        return offer.gpu_count <= ctx.max_gpu_count and offer.size_slug not in ctx.denied_sizes
+        return offer.gpu_count <= ctx.max_gpu_count
 
     # -- already running / starting machines (marginal cost) -------------------------
     for inst in live:
@@ -350,7 +349,7 @@ def _explain(cands: list[Candidate], ctx: Context) -> None:
         c.suitability = max(1, round(100 * best / c.score)) if c.score > 0 else 100
         r: list[str] = []
         if "running" in c.flags or "warm" in c.flags:
-            r.append("A GPU of this type is already on — no start-up wait")
+            r.append("A GPU of this size is already on — no start-up wait")
         elif "starting" in c.flags:
             r.append("Already starting up")
         if c.cost_usd <= cheapest * 1.001:

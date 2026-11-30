@@ -54,8 +54,8 @@ async def put_settings(
         raise HTTPException(422, "The spending limit must be at least the warning level")
     if not 5 <= merged.keep_warm_s <= 3600:
         raise HTTPException(422, "Workers wait between 5 seconds and 1 hour for a next job")
-    if not 1 <= merged.max_workers_per_gpu <= 20:
-        raise HTTPException(422, "Workers per GPU type: between 1 and 20")
+    if not 1 <= merged.max_workers <= 100:
+        raise HTTPException(422, "GPUs at the same time: between 1 and 100")
     data = merged.model_dump(mode="json")
     for k in body:
         await s.execute(

@@ -110,50 +110,107 @@ class _App:
     """Just enough of AppContext for EndpointManager.desired()."""
 
     def __init__(self, env: EnvSettings, gpus: GpuCatalog):
+        from aivo.context import EndpointState
+
         self.env = env
         self.gpus = gpus
         self.deployment_id = uuid.UUID("12345678-1234-5678-1234-567812345678")
+        self.endpoint_state = EndpointState()
 
 
-async def test_one_queue_endpoint_per_gpu_type_without_secrets():
+async def test_one_queue_endpoint_per_gpu_size_without_secrets():
     env = EnvSettings(_env_file=None, worker_image="ghcr.io/x/aivo-worker:0.2.57", runpod_network_volume_id="vol1")
     gpus = GpuCatalog(FakeRunPod(), env)
     await gpus.offers()
     em = EndpointManager(_App(env, gpus))  # type: ignore[arg-type]
-    rs = RuntimeSettings(max_workers_per_gpu=3, keep_warm_s=45, job_timeout_s=1800)
-    body = em.desired("NVIDIA L40S", rs, warm=False)
-    assert body["name"] == "aivo-12345678-l40s"
+    rs = RuntimeSettings(keep_warm_s=45, job_timeout_s=1800)
+    body = em.desired("24gb", rs, warm=False, max_workers=3)
+    assert body["name"] == "aivo-12345678-24gb"
     assert body["type"] == "QUEUE" and body["image"] == "ghcr.io/x/aivo-worker:0.2.57"
-    assert body["gpu"] == {"pools": ["ADA_48_PRO"], "count": 1, "excludedTypes": ["NVIDIA RTX 6000 Ada Generation"]}
+    # the size's pools in their order, without the types it never uses (the L4 is slow)
+    assert body["gpu"] == {"pools": ["ADA_24", "AMPERE_24"], "count": 1, "excludedTypes": ["NVIDIA L4"]}
     assert body["workers"] == {"min": 0, "max": 3, "idleTimeout": 45, "initTimeout": 1800}
     assert body["scaling"]["type"] == "QUEUE_DELAY"  # idle timeout isn't allowed with request-count scaling
     assert body["mounts"] == {"global": [], "network": [{"volumeId": "vol1"}]} and body["dataCenterIds"] == ["EU-NL-1"]
     assert set(body["env"]) == {"AIVO_DEPLOYMENT_ID", "AIVO_GPU_TYPE"}  # no tokens or keys
-    assert em.desired("NVIDIA L40S", rs, warm=True)["workers"]["min"] == 1
-    assert em.config_hash(body) != em.config_hash(em.desired("NVIDIA L40S", rs, warm=True))
+    assert em.desired("24gb", rs, warm=True)["workers"] == {**body["workers"], "min": 1, "max": 1}
+    assert em.desired("24gb", rs, warm=False)["workers"]["max"] == 0  # until it gets a share of the workers
+    assert em.config_hash(body) != em.config_hash(em.desired("24gb", rs, warm=True, max_workers=3))
+    # a pool whose GPUs the size doesn't use (the A40 has too little RAM) isn't listed at all
+    assert em.desired("48gb", rs, warm=False)["gpu"] == {"pools": ["ADA_48_PRO"], "count": 1}
     assert gpu_slug("NVIDIA GeForce RTX 4090") == "rtx-4090"
+
+
+async def test_each_size_offers_what_all_its_gpus_have_at_least():
+    env = EnvSettings(_env_file=None, worker_image="x")
+    rp = FakeRunPod()
+    gpus = GpuCatalog(rp, env)
+    by = {o.size_slug: o for o in await gpus.offers()}
+    assert list(by) == ["24gb", "48gb", "80gb"]
+    small = by["24gb"]
+    assert small.gpus == ("RTX 4090", "RTX A5000") and small.gpu_model == "24 GB GPU"
+    assert (small.vram_gb, small.ram_gb) == (24, 46)  # the RTX A5000 has the least RAM
+    assert small.price_hourly == 1.10 and small.gpu_class == "rtx4090"  # the first in the size's order
+    assert by["80gb"].gpus == ("RTX PRO 6000", "H100 SXM") and by["80gb"].vram_gb == 80
+    # stock decides only whether a size is available and its likely price
+    rp.stock = {"NVIDIA GeForce RTX 4090": []}
+    small = next(o for o in await gpus.offers() if o.size_slug == "24gb")
+    assert small.available and small.price_hourly == 0.68 and small.gpus == ("RTX 4090", "RTX A5000")
+    rp.stock = {"NVIDIA GeForce RTX 4090": [], "NVIDIA RTX A5000": []}
+    assert not next(o for o in await gpus.offers() if o.size_slug == "24gb").available
+    # Never use these GPU types: gone from every size; a size with none left isn't offered
+    rp.stock = None
+    by = {o.size_slug: o for o in await gpus.offers(denied=["NVIDIA RTX A5000"])}
+    assert by["24gb"].gpus == ("RTX 4090",) and by["24gb"].ram_gb == 62
+    assert gpus.gpu_selection("24gb", ["NVIDIA RTX A5000"]) == {"pools": ["ADA_24"], "count": 1}
+    assert "80gb" not in {o.size_slug for o in await gpus.offers(denied=["RTX PRO 6000", "NVIDIA H100 80GB HBM3"])}
+    # a worker's GPU is billed at its own price
+    assert gpus.gpu_type("NVIDIA H100 80GB HBM3")["price"]["serverless"] == 4.18
+    assert gpus.gpu_type("Mock GPU") is None
+
+
+def test_the_worker_limit_goes_to_busy_waiting_then_idle():
+    from datetime import UTC, datetime, timedelta
+
+    from aivo.controller.endpoints import SizeLoad, share_workers
+
+    t = datetime(2026, 11, 30, tzinfo=UTC)
+    small = SizeLoad("24gb", busy=2, waiting=[t + timedelta(seconds=5), t + timedelta(seconds=9)], idle=0)
+    mid = SizeLoad("48gb", busy=1, waiting=[t], idle=0, ready=1)
+    big = SizeLoad("80gb", idle=2)
+    # everything fits: busy + kept ready, waiting, then the idle workers stay
+    assert share_workers(10, [small, mid, big]) == {"24gb": 4, "48gb": 3, "80gb": 2}
+    # tight: busy and kept-ready first, then the oldest waiting creation, whatever its size; idle ones go
+    assert share_workers(5, [small, mid, big]) == {"24gb": 2, "48gb": 3, "80gb": 0}
+    assert share_workers(6, [small, mid, big]) == {"24gb": 3, "48gb": 3, "80gb": 0}
+    # never below what's busy, even if the limit was lowered meanwhile
+    assert share_workers(1, [small, mid, big]) == {"24gb": 2, "48gb": 2, "80gb": 0}
+    # idle workers that a waiting creation will use don't need a slot of their own
+    assert share_workers(10, [SizeLoad("24gb", waiting=[t], idle=1)]) == {"24gb": 1}
+    # RunPod wanting at least one worker per endpoint
+    assert share_workers(10, [SizeLoad("24gb"), SizeLoad("48gb")], floor=1) == {"24gb": 1, "48gb": 1}
 
 
 async def test_endpoint_settings_do_not_follow_stock():
     """Stock changes all the time; every endpoint change is a RunPod release that restarts its workers."""
     env = EnvSettings(_env_file=None, worker_image="ghcr.io/x/aivo-worker:0.2.57")
     rp = FakeRunPod()
-    rp.stock = {"NVIDIA RTX 6000 Ada Generation": []}  # none in stock in the allowed countries right now
+    rp.stock = {"NVIDIA L4": []}  # none in stock in the allowed countries right now
     gpus = GpuCatalog(rp, env)
     await gpus.offers()
     em = EndpointManager(_App(env, gpus))  # type: ignore[arg-type]
     rs = RuntimeSettings()
-    body = em.desired("NVIDIA L40S", rs, warm=False)
-    # the pool's other type is excluded although the filtered catalog doesn't list it now
-    assert body["gpu"]["excludedTypes"] == ["NVIDIA RTX 6000 Ada Generation"]
+    body = em.desired("24gb", rs, warm=False)
+    # excluded although the filtered catalog doesn't list it now: the pools come from the full catalog
+    assert body["gpu"]["excludedTypes"] == ["NVIDIA L4"]
     assert body["dataCenterIds"] == ["EU-NL-1", "EU-RO-1", "EUR-IS-1"]  # the allowed countries, stock or not
-    rp.stock = {"NVIDIA L40S": ["EUR-IS-1"], "NVIDIA H100 80GB HBM3": []}
+    rp.stock = {"NVIDIA GeForce RTX 4090": ["EUR-IS-1"], "NVIDIA RTX A5000": []}
     await gpus.offers()
-    assert em.config_hash(em.desired("NVIDIA L40S", rs, warm=False)) == em.config_hash(body)
+    assert em.config_hash(em.desired("24gb", rs, warm=False)) == em.config_hash(body)
     exact = EnvSettings(_env_file=None, worker_image="x", runpod_data_centers=["EU-RO-1", "EU-NL-1"])
     egpus = GpuCatalog(FakeRunPod(), exact)
     await egpus.offers()
-    assert egpus.data_centers("NVIDIA L40S") == ["EU-NL-1", "EU-RO-1"]
+    assert egpus.data_centers("24gb") == ["EU-NL-1", "EU-RO-1"]
 
 
 def test_long_gpu_names_stay_distinct():
@@ -224,14 +281,14 @@ async def test_a_global_volume_is_mounted_in_any_data_center_and_the_worker_is_t
     env = EnvSettings(_env_file=None, worker_image="ghcr.io/x/aivo-worker:0.2.57", runpod_global_volume_id="gv1")
     gpus = GpuCatalog(FakeRunPod(), env)
     await gpus.offers()
-    body = EndpointManager(_App(env, gpus)).desired("NVIDIA L40S", RuntimeSettings(), warm=False)  # type: ignore[arg-type]
+    body = EndpointManager(_App(env, gpus)).desired("48gb", RuntimeSettings(), warm=False)  # type: ignore[arg-type]
     assert body["mounts"] == {"network": [], "global": [{"volumeId": "gv1"}]}
     assert body["env"]["AIVO_VOLUME_KIND"] == "global"
     plain = EnvSettings(_env_file=None, worker_image="ghcr.io/x/aivo-worker:0.2.57")
     pgpus = GpuCatalog(FakeRunPod(), plain)
     await pgpus.offers()
-    unpinned = EndpointManager(_App(plain, pgpus)).desired("NVIDIA L40S", RuntimeSettings(), warm=False)  # type: ignore[arg-type]
-    assert body["dataCenterIds"] == unpinned["dataCenterIds"]  # wherever the GPU type is, unlike a network volume
+    unpinned = EndpointManager(_App(plain, pgpus)).desired("48gb", RuntimeSettings(), warm=False)  # type: ignore[arg-type]
+    assert body["dataCenterIds"] == unpinned["dataCenterIds"]  # wherever the GPUs are, unlike a network volume
     with pytest.raises(pydantic.ValidationError):
         EnvSettings(_env_file=None, runpod_global_volume_id="gv1", runpod_network_volume_id="nv1")
 

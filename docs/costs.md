@@ -32,8 +32,10 @@
   an L40S-class GPU ≈ $0.95.
 
 ## How the GPU is chosen
-For each GPU type the scorer estimates:
-- **wait** = time until a worker has the job (queue + cold start; ~0 when a worker of that type is
+aivo runs on three GPU sizes (24 GB, 48 GB, 80 GB+), each on several GPU types; RunPod picks a free one
+(see [operations-runpod.md](operations-runpod.md)). For each size the scorer estimates, from the size's
+likely GPU:
+- **wait** = time until a worker has the job (queue + cold start; ~0 when a worker of that size is
   on) + model load + generation + delivery;
 - **cost** = price × the billed part of that time, plus the expected wait for a next creation.
 
@@ -45,9 +47,9 @@ It then minimizes `cost + λ × wait`. The λ values are what an hour of waiting
 | Balanced | $4 |
 | Fastest | $20 |
 
-Small penalties are added for GPU types that often had no free GPU lately, for far more GPU than
+Small penalties are added for sizes that often had no free GPU lately, for far more GPU than
 needed, and for lighter model variants. Estimates start from priors and are replaced by the timings
-measured on your own runs.
+measured on your own runs. Each worker is billed at the price of the GPU it actually got.
 
 ## Limits
 - **Warning level** (`soft_cap_usd`, default $30/month): users confirm each new creation.
