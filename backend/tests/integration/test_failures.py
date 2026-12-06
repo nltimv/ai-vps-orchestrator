@@ -2,6 +2,7 @@
 
 import asyncio
 import uuid
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -83,6 +84,11 @@ async def test_cancel_while_waiting_for_a_gpu_and_while_running(env):
         h.runpod.chaos = ["no_gpu"]
         j = (await h.client.post("/api/v1/jobs", json=IMG)).json()
         await h.wait_job(j["id"], states=("assigned",), timeout=10)
+
+        async def queued() -> bool:  # in RunPod's queue, where no GPU takes it
+            return any(ep.jobs for ep in h.runpod.endpoints.values())
+
+        await h.wait_for(queued, timeout=10)
         await h.client.post(f"/api/v1/jobs/{j['id']}/cancel")
         assert (await h.wait_job(j["id"], timeout=20))["state"] == "cancelled"
         (first,) = h.runpod.endpoints.values()
@@ -151,6 +157,9 @@ async def test_orphan_endpoints_deleted_only_for_this_deployment(env):
         mine = (await h.runpod.create_endpoint({**body, "env": mine_env}))["id"]
         theirs = {"name": "left-over-2", "env": {"AIVO_DEPLOYMENT_ID": str(uuid.uuid4())}}
         other = (await h.runpod.create_endpoint({**body, **theirs}))["id"]  # RunPod names are unique
+        hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+        for eid in (mine, other):  # left over from long ago (a new one may still be being saved: left alone)
+            h.runpod.endpoints[eid].created_at = hour_ago
 
         async def deleted():
             return mine in h.runpod.deleted

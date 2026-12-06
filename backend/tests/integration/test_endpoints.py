@@ -172,3 +172,28 @@ async def test_endpoints_from_before_sizes_go_once_nothing_runs_on_them(env):
         await sync()
         assert old not in rp.endpoints and old in rp.deleted
         assert (await h.sql("SELECT count(*) FROM gpu_endpoints WHERE gpu_type = 'NVIDIA L40S'"))[0][0] == 0
+
+
+async def test_an_endpoint_being_made_is_not_swept_away_as_left_over(env):
+    """Housekeeping removes endpoints of this deployment that aivo doesn't know. One that RunPod just made, but
+    whose record isn't saved yet (another task or process is still at it), must not count as left over."""
+    import asyncio
+
+    async with Harness(env) as h:
+        await h.setup_admin()
+        rp = h.runpod
+        made = asyncio.Event()
+        create = rp.create_endpoint
+
+        async def slow_create(body):  # type: ignore[no-untyped-def]
+            out = await create(body)
+            made.set()
+            await asyncio.sleep(0.5)  # the endpoint exists at RunPod; aivo hasn't saved it yet
+            return out
+
+        rp.create_endpoint = slow_create
+        a = (await h.client.post("/api/v1/jobs", json={"kind": "image", "prompt": "a fox", "quality": "draft"})).json()
+        await asyncio.wait_for(made.wait(), 20)
+        await h.ctx.controller.housekeeping.endpoints.sync()  # right then
+        assert rp.deleted == [], "a new endpoint was deleted as left over"
+        assert (await h.wait_job(a["id"]))["state"] == "succeeded"

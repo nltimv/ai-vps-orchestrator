@@ -42,6 +42,14 @@ NAME_TAKEN = re.compile(r"names? must be unique|similar template", re.IGNORECASE
 ACTIVE = ("assigned", "preparing", "running", "fetching")
 ON_A_WORKER = ("preparing", "running", "fetching")
 CAP_KEEP_S = 3600  # how long a worker limit RunPod enforced is kept before the setting is tried again
+ORPHAN_GRACE_S = 600  # an endpoint of this deployment that aivo doesn't know is left alone this long after it's made
+
+
+def _when(value: Any) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
+    except ValueError:
+        return None
 
 
 @dataclass
@@ -480,9 +488,14 @@ class EndpointManager:
         except Exception as e:
             log.info("could not list RunPod endpoints: %s", e)
             return
+        now = utcnow()
         for ep in endpoints:
             env = ep.get("env") or {}
             if env.get("AIVO_DEPLOYMENT_ID") != dep or str(ep.get("id")) in known:
+                continue
+            made = _when(ep.get("createdAt"))
+            if made is not None and (now - made).total_seconds() < ORPHAN_GRACE_S:
+                # just made: its record may not be saved yet (another task or process is still creating it)
                 continue
             log.warning("deleting RunPod endpoint %s (%s): aivo no longer uses it", ep.get("id"), ep.get("name"))
             try:
