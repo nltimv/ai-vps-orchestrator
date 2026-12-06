@@ -28,12 +28,16 @@ from typing import Any
 
 from aivo.providers.base import ConfigError, QuotaError
 
+# (type id, name, pool, GPU memory, $/hour, RAM): prices are per pool, as at RunPod
 CATALOG = [
     ("NVIDIA RTX 4000 Ada Generation", "RTX 4000 Ada", "AMPERE_16", 20, 0.58, 40),
+    ("NVIDIA GeForce RTX 4090", "RTX 4090", "ADA_24", 24, 1.10, 62),
     ("NVIDIA RTX A5000", "RTX A5000", "AMPERE_24", 24, 0.68, 46),
     ("NVIDIA L4", "L4", "AMPERE_24", 24, 0.68, 50),
     ("NVIDIA L40S", "L40S", "ADA_48_PRO", 48, 1.91, 94),
     ("NVIDIA RTX 6000 Ada Generation", "RTX 6000 Ada", "ADA_48_PRO", 48, 1.91, 167),
+    ("NVIDIA A40", "A40", "AMPERE_48", 48, 1.22, 50),
+    ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "RTX PRO 6000", "BLACKWELL_96", 96, 3.69, 180),
     ("NVIDIA H100 80GB HBM3", "H100 SXM", "ADA_80_PRO", 80, 4.18, 188),
 ]
 DATA_CENTERS = [
@@ -99,6 +103,7 @@ class FakeRunPod:
         chaos: list[str] | None = None,
         max_workers_total: int = 5,
         flashboot_limit: int | None = None,
+        linger_s: float = 0.0,
         tick_s: float = 0.05,
         progress_every_s: float = 0.2,
     ):
@@ -108,6 +113,8 @@ class FakeRunPod:
         self.workflows: dict[str, Any] = {}  # aivo job id -> the workflow its worker ran (for tests)
         self.max_workers_total = max_workers_total
         self.flashboot_limit = flashboot_limit  # like RunPod plans: FlashBoot on at most this many endpoints
+        # RunPod often keeps a worker (the same process) a while past its idle timeout and gives it the next job
+        self.linger_s = linger_s
         self.tick_s = tick_s
         self.progress_every_s = progress_every_s
         self.endpoints: dict[str, FakeEndpoint] = {}
@@ -209,8 +216,22 @@ class FakeRunPod:
         self.endpoints[ep.id] = ep
         return ep.as_json()
 
+    def gpu_for(self, ep: FakeEndpoint) -> tuple[str, float]:
+        """The GPU a new worker of this endpoint gets: the first type of its pools, in order, not excluded."""
+        gpu = ep.body.get("gpu") or {}
+        excluded = set(gpu.get("excludedTypes") or [])
+        for pool in gpu.get("pools") or []:
+            for tid, _name, p, mem, _price, _ram in CATALOG:
+                if p == pool and tid not in excluded:
+                    return tid, float(mem)
+        return "Mock GPU", 48.0
+
     async def update_endpoint(self, endpoint_id: str, body: dict[str, Any]) -> dict[str, Any]:
         ep = self.endpoints[endpoint_id]
+        if "workers" in body:  # like RunPod: the max workers of all endpoints together are limited
+            others = sum(e.body["workers"]["max"] for e in self.endpoints.values() if e.id != endpoint_id)
+            if others + int(body["workers"].get("max", ep.body["workers"]["max"])) > self.max_workers_total:
+                raise QuotaError("HTTP 400: max workers limit exceeded for your account", http_status=400)
         self.updates.append((endpoint_id, sorted(body)))
         for k, v in body.items():
             ep.body[k] = {**ep.body.get(k, {}), **v} if isinstance(v, dict) and k == "workers" else v
@@ -290,8 +311,9 @@ class FakeRunPod:
 
         wid = f"wrk-{secrets.token_hex(4)}"
         root = self._root / ep.id / wid
+        gpu = self.gpu_for(ep)
         runtime = WorkerRuntime(
-            MockEngine(self.job_seconds, seen=self.workflows),
+            MockEngine(self.job_seconds, seen=self.workflows, gpu_name=gpu[0], gpu_vram_gb=gpu[1]),
             models_dir=root / "models",
             job_dir=root / "jobs",
             simulate_files=True,
@@ -319,9 +341,12 @@ class FakeRunPod:
             if j.status == "IN_QUEUE" and now - j.submitted > ttl:
                 j.status, j.finished = "TIMED_OUT", now
         queued = [j for j in ep.jobs if j.status == "IN_QUEUE"]
+        # an endpoint whose max workers was lowered stops idle workers beyond it
+        for w in [w for w in ep.workers if w.job is None][: max(0, len(ep.workers) - int(workers.get("max", 1)))]:
+            ep.workers.remove(w)
         # scale down idle workers (keep the endpoint's minimum)
         for w in list(ep.workers):
-            if w.job is None and w.ready_at <= now and now - w.last_job_end > idle_timeout:
+            if w.job is None and w.ready_at <= now and now - w.last_job_end > idle_timeout + self.linger_s:
                 if len(ep.workers) > int(workers.get("min", 0)):
                     ep.workers.remove(w)
         # start workers for waiting jobs, up to the endpoint's max

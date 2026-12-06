@@ -37,13 +37,13 @@ aivo's address, the job id and a one-time 256-bit token. The worker uses it to t
 - **Storage:** aivo stores only the token's SHA-256 and compares in constant time.
 - **Scope:** it opens only that job: its spec, its starting picture, progress, results, done/failed.
 - **Lifetime:** it works only while the job waits for or is with a worker. It stops working when the
-  job ends, is cancelled or moves to another GPU type.
+  job ends, is cancelled or moves to another GPU size.
 - **No hints:** a wrong token and an unknown job both get 401.
 - **Uploads:** each upload is checked against the SHA-256 the worker sends with it.
 
 **What RunPod holds:**
 - **API key:** aivo's RunPod API key stays in the backend.
-- **Endpoint settings:** the worker image, aivo's deployment id and the GPU type. No keys or tokens.
+- **Endpoint settings:** the worker image, aivo's deployment id and the GPU size. No keys or tokens.
 - **Jobs:** only the ticket (useless once the job ends) and the result's file names.
 - **Prompts and pictures:** never in RunPod's job system. RunPod runs the GPU, so on the worker itself
   aivo trusts RunPod as much as any GPU provider.

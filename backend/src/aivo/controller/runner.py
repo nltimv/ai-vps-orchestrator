@@ -1,7 +1,7 @@
-"""One task per job sent to RunPod: submit it to the GPU type's queue and watch it until it ends.
+"""One task per job sent to RunPod: submit it to its GPU size's queue and watch it until it ends.
 
 The worker itself reports progress, delivers the results and says when it's done (``api/routes/worker.py``).
-This runner covers what the worker can't: no worker took the job in time (-> the next GPU type), the
+This runner covers what the worker can't: no worker took the job in time (-> the next bigger GPU size), the
 worker vanished (RunPod retries; after that the job fails), the user cancelled, or RunPod lost the job.
 """
 
@@ -116,13 +116,17 @@ class JobRunner:
             row.runpod_job_id, row.submitted_at = rp_id, utcnow()
             await record_attempt(s, None, offer, "created")
         log.info("job %s queued on %s (%s)", job.id, offer.size_slug, rp_id)
+        try:  # it needs a worker of that size: move one of the account's workers there if one is spare
+            await self.endpoints.rebalance()
+        except Exception as e:
+            log.warning("could not share the workers out: %s", e)
 
     async def _record(self, offer: GpuOffer, outcome: str, error: str) -> None:
         async with self.app.sessionmaker() as s, s.begin():
             await record_attempt(s, None, offer, outcome, error=error)
 
     async def _next_gpu(self, job: Job, reason: str, *, quota: bool = False) -> None:
-        """Move the job to the next GPU type on its list, or back to waiting for any GPU."""
+        """Move the job to the next GPU size on its list, or back to waiting for any GPU."""
         app = self.app
         rs = await app.runtime()
         cands = list(job.candidates or [])

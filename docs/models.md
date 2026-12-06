@@ -15,8 +15,10 @@ This page explains which models/pipelines aivo offers, why, and on which RunPod 
 | H100 | 80 GB | $4.18 | ~2–3× faster; full-precision variants |
 | RTX PRO 6000 | 96 GB | ~$4.00 | |
 
-Prices and stock are read live from RunPod's GPU catalog, never hard-coded. Stock changes a lot,
-which is why the scheduler ranks GPU types and moves a job to the next one when no GPU becomes free.
+Prices and stock are read live from RunPod's GPU catalog, never hard-coded. aivo groups these into
+three GPU sizes (24 GB: RTX 4090, 3090, A5000, 5090; 48 GB: L40S, L40, RTX 6000 Ada, A6000; 80 GB+: RTX
+PRO 6000, A100, H100), one RunPod endpoint each; RunPod runs a worker on whichever GPU of the size is
+free. Stock changes a lot, which is why a job moves to the next bigger size when none becomes free.
 
 ## The catalog
 
@@ -95,12 +97,12 @@ prompt in the form they were trained on. aivo does four things:
 
 | Kind | Default GPU | Faster option |
 |---|---|---|
-| Images and music | 16–24 GB | 48 GB tier |
-| Video | 48 GB tier | H100 at *Best* quality or with *Fastest* priority |
+| Images and music | 24 GB size | 48 GB size |
+| Video | 48 GB size | 80 GB+ size at *Best* quality or with *Fastest* priority |
 
-The suitability scorer decides this per request. It compares the cost of each GPU type with the
-value of the waiting time, so cold-start time counts too. A GPU type with a worker already on
-(waiting for a next creation) starts without a cold start and usually wins.
+The suitability scorer decides this per request. It compares the cost of each GPU size with the
+value of the waiting time, so cold-start time counts too. A size with a worker already on (waiting
+for a next creation) starts without a cold start and usually wins.
 
 ### Left out (and why)
 - **Wan 2.5 / 2.6 / 2.7 / 3.0**: hosted-only; no downloadable weights.

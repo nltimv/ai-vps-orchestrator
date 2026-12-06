@@ -42,11 +42,11 @@ export function SettingsPage() {
 
       <Section title="GPUs" desc="Creations run on RunPod Serverless: you pay for a GPU only while it works (and while it waits briefly for a next creation).">
         <div className="grid gap-4 sm:grid-cols-2">
-          <NumberField label="GPUs of one type at the same time" value={draft.max_workers_per_gpu} min={1} max={20}
-            onChange={(v) => set("max_workers_per_gpu", Math.round(v))} />
+          <NumberField label="GPUs at the same time (your RunPod account's limit, or less)" value={draft.max_workers} min={1} max={100}
+            onChange={(v) => set("max_workers", Math.round(v))} />
           <NumberField label="Keep a GPU waiting for a next creation (seconds)" value={draft.keep_warm_s} min={5} max={3600}
             onChange={(v) => set("keep_warm_s", Math.round(v))} />
-          <NumberField label="Try another GPU type if none is free after (minutes)" value={Math.round(draft.gpu_fallback_after_s / 60)} min={1}
+          <NumberField label="Try a bigger GPU if none is free after (minutes)" value={Math.round(draft.gpu_fallback_after_s / 60)} min={1}
             onChange={(v) => set("gpu_fallback_after_s", Math.round(v * 60))} />
           <NumberField label="Give up waiting for a free GPU after (minutes)" value={Math.round(draft.capacity_wait_max_s / 60)}
             onChange={(v) => set("capacity_wait_max_s", Math.round(v * 60))} />

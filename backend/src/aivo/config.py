@@ -170,11 +170,12 @@ class RuntimeSettings(BaseModel):
     hard_cap_usd: float = 40.0
     overrun_margin_usd: float = 2.0
     enabled_models: list[str] | None = None  # None = manifest defaults
-    # RunPod: workers per GPU type at the same time (the endpoint's max workers)
-    max_workers_per_gpu: int = 2
+    # RunPod: workers at the same time, all GPU sizes together (your RunPod account's limit, or less). aivo shares
+    # them out among the sizes by demand: running creations first, then waiting ones, then idle workers.
+    max_workers: int = 10
     # RunPod: a worker waits this long for a next job before it stops (billed while it waits)
     keep_warm_s: int = 60
-    # No worker took the job within this time: try the next GPU type
+    # No worker took the job within this time: try the next bigger GPU size
     gpu_fallback_after_s: int = 300
     # Give up when no GPU took the job within this time
     capacity_wait_max_s: int = 1800

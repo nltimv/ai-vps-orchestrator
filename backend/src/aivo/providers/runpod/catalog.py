@@ -5,12 +5,14 @@ from __future__ import annotations
 import logging
 import re
 import time
+from collections.abc import Iterable
 from typing import Any
 
 from aivo.config import EnvSettings
 from aivo.providers.base import ConfigError, GpuOffer, RegionMeta
 from aivo.providers.regions import region_meta, register_regions
 from aivo.providers.runpod.api import RunPodAPI
+from aivo.providers.runpod.sizes import BY_ID, SIZES, GpuSize
 
 log = logging.getLogger(__name__)
 
@@ -80,12 +82,12 @@ CATALOG_MAX_AGE_S = 3600  # the full GPU list and the data center list change ra
 
 
 class GpuCatalog:
-    """Fetches the GPU types and remembers what creating an endpoint for one needs (pool, data centers).
+    """Fetches RunPod's GPU types and offers GPU sizes (sizes.py): one endpoint each, on several GPU pools.
 
     An endpoint's settings must not follow stock: every change makes a new RunPod release, and its workers start
-    over. So the pool's other GPU types come from the full catalog (the country-filtered one lists only types
-    with stock right now), and endpoints may use every data center in the allowed countries (RunPod starts
-    workers only where there is stock anyway).
+    over. So a size's GPU types come from the full catalog (the country-filtered one lists only types with stock
+    right now), and endpoints may use every data center in the allowed countries (RunPod starts workers only where
+    there is stock anyway). Stock only decides whether a size is available and its likely price.
     """
 
     def __init__(self, api: RunPodAPI, env: EnvSettings):
@@ -97,6 +99,7 @@ class GpuCatalog:
         self.dcs: dict[str, list[str]] = {}  # GPU type id -> data centers with stock (for availability)
         self.allowed_dcs: list[str] = []  # where endpoints may run: stable, sorted
         self._seen_dcs: set[str] = set()
+        self._ram: dict[str, float] = {}  # GPU type -> RunPod's RAM for one GPU (kept: only listed while in stock)
         self._all: list[dict[str, Any]] = []
         self._dc_ids: list[str] = []
         self._fetched_at = -1e18
@@ -143,7 +146,11 @@ class GpuCatalog:
         self._seen_dcs |= picked | stocked
         return sorted(self._seen_dcs)
 
-    async def offers(self) -> list[GpuOffer]:
+    async def offers(self, denied: Iterable[str] = ()) -> list[GpuOffer]:
+        """One offer per GPU size (sizes.py): what every GPU the size may run on has at least, and its likely price.
+
+        ``denied``: GPU types never to use (Settings); they're left out of every size.
+        """
         params: dict[str, Any] = {"include": "AVAILABILITY", "product": "SERVERLESS"}
         explicit = [d.strip() for d in self.env.runpod_data_centers if d.strip()]
         if self.env.runpod_countries and not explicit:
@@ -151,7 +158,6 @@ class GpuCatalog:
         gpus = await self.api.gpu_types(params)
         await self._stable_catalogs()
         volume_dc = await self.volume_dc()
-        allow = {a.strip().lower() for a in self.env.runpod_gpu_types if a.strip()}
         types: dict[str, dict[str, Any]] = {}
         pools: dict[str, list[str]] = {}
         for g in self._all:
@@ -159,19 +165,15 @@ class GpuCatalog:
                 types[g["id"]] = g
                 pools.setdefault(g["pool"], []).append(g["id"])
         dcs_by_type: dict[str, list[str]] = {}
-        out: list[GpuOffer] = []
-        for g in gpus:
+        for g in gpus:  # stock in the allowed countries, and RunPod's RAM per GPU (only listed with stock)
             tid, pool = g.get("id"), g.get("pool")
-            price = (g.get("price") or {}).get("serverless")
-            if not tid or not pool or price is None:
+            if not tid or not pool:
                 continue
-            types[tid] = g
+            types[tid] = {**types.get(tid, {}), **g}
             if tid not in pools.setdefault(pool, []):
                 pools[pool].append(tid)
-            if str(g.get("manufacturer", "NVIDIA")).upper() != "NVIDIA":
-                continue  # the worker image is built for CUDA
-            if allow and tid.lower() not in allow and str(g.get("name", "")).lower() not in allow:
-                continue
+            if g.get("minRam"):
+                self._ram[tid] = float(g["minRam"])
             dcs = [
                 d["id"]
                 for d in g.get("dataCenters") or []
@@ -182,40 +184,83 @@ class GpuCatalog:
             if volume_dc:
                 dcs = [d for d in dcs if d == volume_dc]
             dcs_by_type[tid] = dcs
-            vram = float(g.get("memory") or 0)
-            out.append(
-                GpuOffer(
-                    provider="runpod",
-                    size_slug=tid[:64],
-                    region=self.region,
-                    gpu_model=str(g.get("name") or tid),
-                    gpu_class=gpu_class_of(g.get("name"), tid),
-                    gpu_count=1,
-                    vram_gb=vram,
-                    vcpus=int(g.get("minVcpuCount") or 0),
-                    # host RAM for one GPU; when RunPod doesn't say, assume twice the GPU memory
-                    ram_gb=float(g.get("minRam") or 2 * vram),
-                    disk_gb=float(self.env.runpod_disk_gb),
-                    scratch_gb=0.0,
-                    price_hourly=float(price),
-                    vendor="nvidia",
-                    available=bool(dcs) and str(g.get("availability", "")).upper() != "NONE",
-                )
-            )
-        stocked = {d for ds in dcs_by_type.values() for d in ds}
         self.types, self.pool_types, self.dcs = types, pools, dcs_by_type
+        stocked = {d for ds in dcs_by_type.values() for d in ds}
         self.allowed_dcs = self._allowed(explicit, volume_dc, stocked)
+        return [o for size in SIZES if (o := self._size_offer(size, denied)) is not None]
+
+    def included(self, size: GpuSize, denied: Iterable[str] = ()) -> list[str]:
+        """The GPU types a size may run on, in its pools' order: NVIDIA (the worker image is built for CUDA), not
+        excluded by the size, not denied in Settings, and in AIVO_RUNPOD_GPU_TYPES when that's set."""
+        allow = {a.strip().lower() for a in self.env.runpod_gpu_types if a.strip()}
+        no = {d.strip().lower() for d in denied if d.strip()} | {x.lower() for x in size.exclude}
+        out = []
+        for pool in size.pools:
+            for tid in sorted(self.pool_types.get(pool, [])):
+                g = self.types.get(tid, {})
+                name = str(g.get("name") or tid).lower()
+                if str(g.get("manufacturer", "NVIDIA")).upper() != "NVIDIA" or tid.lower() in no or name in no:
+                    continue
+                if allow and tid.lower() not in allow and name not in allow:
+                    continue
+                out.append(tid)
         return out
 
-    def gpu_selection(self, type_id: str) -> dict[str, Any]:
-        """The endpoint's ``gpu`` block: the type's pool minus the pool's other types."""
-        g = self.types.get(type_id)
-        if g is None:
-            raise ConfigError(f"unknown RunPod GPU type {type_id}")
-        pool = g["pool"]
-        excluded = sorted(t for t in self.pool_types.get(pool, []) if t != type_id)
-        return {"pools": [pool], "count": 1, **({"excludedTypes": excluded} if excluded else {})}
+    def _size_offer(self, size: GpuSize, denied: Iterable[str]) -> GpuOffer | None:
+        inside = self.included(size, denied)
+        priced = [t for t in inside if (self.types[t].get("price") or {}).get("serverless") is not None]
+        if not priced:
+            return None
+        stocked = [t for t in priced if self.dcs.get(t)]
+        likely = (stocked or priced)[0]  # the first GPU in the size's priority order that has stock
+        mem = min(float(self.types[t].get("memory") or 0) for t in priced)
 
-    def data_centers(self, type_id: str) -> list[str]:
-        """Where this GPU type's endpoint may run: the same stable list for every type (see the class)."""
-        return self.allowed_dcs or sorted(self.dcs.get(type_id) or [d for d in self.env.runpod_data_centers if d])
+        def ram(t: str) -> float:  # RunPod lists RAM only with stock; when unknown, assume twice the GPU memory
+            return self._ram.get(t) or 2 * float(self.types[t].get("memory") or 0)
+
+        g = self.types[likely]
+        return GpuOffer(
+            provider="runpod",
+            size_slug=size.id,
+            region=self.region,
+            gpu_model=size.label,
+            gpu_class=gpu_class_of(g.get("name"), likely),
+            gpu_count=1,
+            vram_gb=mem,
+            vcpus=min(int(self.types[t].get("minVcpuCount") or 0) for t in priced),
+            ram_gb=min(ram(t) for t in priced),
+            disk_gb=float(self.env.runpod_disk_gb),
+            scratch_gb=0.0,
+            price_hourly=float(g["price"]["serverless"]),
+            vendor="nvidia",
+            available=bool(stocked),
+            gpus=tuple(str(self.types[t].get("name") or t) for t in priced),
+        )
+
+    def gpu_selection(self, size_id: str, denied: Iterable[str] = ()) -> dict[str, Any]:
+        """The endpoint's ``gpu`` block: the size's pools (those with a GPU it may use), minus every other type in
+        them. Sorted, so it only changes when the size's GPUs do (each change is a new RunPod release)."""
+        size = BY_ID.get(size_id)
+        if size is None:
+            raise ConfigError(f"unknown GPU size {size_id}")
+        inside = set(self.included(size, denied))
+        pools = [p for p in size.pools if inside & set(self.pool_types.get(p, []))]
+        if not pools:
+            raise ConfigError(f"no GPU type is left for the {size.label} (see Never use these GPU types)")
+        excluded = sorted(t for p in pools for t in self.pool_types.get(p, []) if t not in inside)
+        return {"pools": pools, "count": 1, **({"excludedTypes": excluded} if excluded else {})}
+
+    def gpu_type(self, name: str | None) -> dict[str, Any] | None:
+        """RunPod's entry for the GPU a worker reports (nvidia-smi's name is RunPod's GPU type id)."""
+        if not name:
+            return None
+        low = name.strip().lower()
+        for tid, g in self.types.items():
+            if low in (tid.lower(), str(g.get("name") or "").lower()):
+                return {**g, "id": tid}
+        return None
+
+    def data_centers(self, size_id: str) -> list[str]:
+        """Where a size's endpoint may run: the same stable list for every size (see the class)."""
+        stocked = sorted({d for ds in self.dcs.values() for d in ds})
+        return self.allowed_dcs or stocked or [d for d in self.env.runpod_data_centers if d]

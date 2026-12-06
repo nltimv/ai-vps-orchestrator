@@ -21,6 +21,7 @@ from aivo.placement.request import build_request
 from aivo.placement.scorer import rank
 from aivo.providers.base import ProviderError
 from aivo.providers.regions import region_meta
+from aivo.providers.runpod.sizes import BY_ID
 from aivo.services.jobs import machine_choice
 
 router = APIRouter(prefix="/machines", tags=["machines"])
@@ -62,10 +63,18 @@ async def list_gpus(
     for e, h in zip(endpoints, healths, strict=True):
         hw = (h or {}).get("workers") or {}
         hj = (h or {}).get("jobs") or {}
+        size = BY_ID.get(e.gpu_type)
         gpus.append(
             {
                 "gpu_type": e.gpu_type,
                 "gpu": e.gpu_name,
+                # the GPU types this size's workers may get (empty: an endpoint from before sizes, being removed)
+                "gpus": [
+                    str(app.gpus.types.get(t, {}).get("name") or t) for t in app.gpus.included(size, rs.denied_sizes)
+                ]
+                if size
+                else [],
+                "max_workers": e.max_workers,  # its share of the worker limit right now
                 "gpu_class": e.gpu_class,
                 "vram_gb": e.vram_gb,
                 "price_hourly": float(e.price_hourly),
@@ -124,7 +133,9 @@ async def list_gpus(
     return {
         "gpus": gpus,
         "workers": workers,
-        "max_workers_per_gpu": rs.max_workers_per_gpu,
+        "max_workers": rs.max_workers,
+        # RunPod refused more workers than this lately: the account's limit is lower than the setting
+        "worker_cap": app.endpoint_state.worker_cap,
         "keep_warm_s": rs.keep_warm_s,
         "offers_error": app.offers.error,
     }

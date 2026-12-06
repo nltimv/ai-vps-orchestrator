@@ -61,6 +61,7 @@ class MachineChoice(BaseModel):
     key: str
     instance_id: uuid.UUID | None
     gpu: str
+    gpus: list[str] = Field(default_factory=list)  # a GPU size: the GPU types its workers may get
     gpu_class: str | None
     vram_gb: float
     region: str

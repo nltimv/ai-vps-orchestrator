@@ -34,9 +34,10 @@ from aivo.controller.jobspec import (
     work_spec,
 )
 from aivo.controller.lifecycle import job_progress, transition_job
-from aivo.controller.workers import job_cost, worker_done, worker_session
+from aivo.controller.workers import WorkerGpu, job_cost, worker_done, worker_session
 from aivo.db.models import Asset, GpuEndpoint, Instance, Job
 from aivo.events.bus import emit
+from aivo.providers.runpod.catalog import gpu_class_of
 from aivo.storage.thumbnails import make_thumbnail
 from aivo_protocol import PROTOCOL_VERSION, protocol_compatible, protocol_tuple
 from aivo_protocol.worker_api import (
@@ -150,6 +151,25 @@ async def finish_partly(
     return True
 
 
+def reported_gpu(app: AppContext, body: WorkerInfo) -> WorkerGpu | None:
+    """The GPU the worker got, as RunPod lists it (price, memory); its speed class from aivo's catalog."""
+    if body.gpu is None:
+        return None
+    t = app.gpus.gpu_type(body.gpu.name)
+    if t is None:
+        return None
+    name = str(t.get("name") or t["id"])
+    price = (t.get("price") or {}).get("serverless")
+    if price is None:
+        return None
+    return WorkerGpu(
+        name=name,
+        gpu_class=gpu_class_of(name, t["id"]) or app.catalog.gpu_class_for(name, t["id"]),
+        vram_gb=float(t.get("memory") or body.gpu.vram_total_gb or 0),
+        price_hourly=float(price),
+    )
+
+
 @router.post("/jobs/{job_id}/spec")
 async def spec(
     body: WorkerInfo,
@@ -165,7 +185,7 @@ async def spec(
     endpoint = None
     if job.endpoint_id:
         endpoint = (await s.execute(select(GpuEndpoint).where(GpuEndpoint.id == job.endpoint_id))).scalar_one_or_none()
-    inst = await worker_session(s, job, body, endpoint, app.env.runpod_region)
+    inst = await worker_session(s, job, body, endpoint, app.env.runpod_region, gpu=reported_gpu(app, body))
     retry = job.state in ("running", "fetching") or job.worker_contact_at is not None
     if job.worker_contact_at is None and job.submitted_at is not None:
         # from submitting until a worker had the job: the queue wait plus the worker's cold start

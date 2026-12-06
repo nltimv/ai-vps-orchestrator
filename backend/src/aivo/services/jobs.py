@@ -46,6 +46,7 @@ def machine_choice(c: Candidate) -> MachineChoice:
         key=c.key,
         instance_id=c.instance_id,
         gpu=c.offer.gpu_model,
+        gpus=list(c.offer.gpus),
         gpu_class=c.offer.gpu_class,
         vram_gb=c.offer.vram_gb,
         region=c.offer.region,

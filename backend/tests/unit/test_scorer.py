@@ -15,8 +15,9 @@ CAT = Catalog.load(REPO_ROOT / "catalog")
 ENABLED = set(CAT.models)
 
 
-SMALL = "NVIDIA RTX 4000 Ada Generation"
-L40S = "NVIDIA L40S"
+SMALL = "24gb"  # GPU sizes (providers/runpod/sizes.py): one RunPod endpoint each, on several GPU pools
+MID = "48gb"
+BIG = "80gb"
 
 
 async def offers():
@@ -56,7 +57,7 @@ async def test_vram_floor_respected():
     assert all(x.offer.size_slug != SMALL for x in c)
 
 
-async def test_wan_balanced_picks_48gb_fast_best_picks_h100():
+async def test_wan_balanced_picks_48gb_fast_best_picks_the_biggest():
     o = await offers()
     # Standard (the 4-step speed-up): a short job, so a 48 GB card is the balanced pick
     bal = rank(req(kind="video", model="wan22-a14b", quality="standard"), o, [], ctx())
@@ -64,18 +65,18 @@ async def test_wan_balanced_picks_48gb_fast_best_picks_h100():
     high = rank(req(kind="video", model="wan22-a14b", quality="high"), o, [], ctx())
     assert high[0].offer.vram_gb >= 48
     fast = rank(req(kind="video", model="wan22-a14b", quality="best", preference="fast"), o, [], ctx())
-    assert fast[0].offer.gpu_class in ("h100", "h200")
+    assert fast[0].offer.size_slug == BIG
     bal_best = rank(req(kind="video", model="wan22-a14b", quality="best", preference="balanced"), o, [], ctx())
     assert bal_best[0].offer.vram_gb >= 48  # on RunPod's prices an H100 can be worth it for long videos
 
 
-async def test_a_gpu_type_with_a_worker_up_starts_without_waiting():
+async def test_a_gpu_size_with_a_worker_up_starts_without_waiting():
     o = await offers()
     r = req(model="z-image-turbo")
     cold = {x.offer.size_slug: x for x in rank(r, o, [], ctx())}
-    warm = {x.offer.size_slug: x for x in rank(r, o, [], ctx(warm_sizes=frozenset({L40S})))}
-    assert warm[L40S].wait_s < cold[L40S].wait_s
-    assert "A GPU of this type is already on — no start-up wait" in warm[L40S].reasons
+    warm = {x.offer.size_slug: x for x in rank(r, o, [], ctx(warm_sizes=frozenset({MID})))}
+    assert warm[MID].wait_s < cold[MID].wait_s
+    assert "A GPU of this size is already on — no start-up wait" in warm[MID].reasons
 
 
 async def test_cooldown_and_failures_demote():

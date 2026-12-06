@@ -47,7 +47,7 @@ export function MachinesPage({ isAdmin }: { isAdmin: boolean }) {
     <div>
       <PageHeader
         title="GPUs"
-        subtitle="Creations run on RunPod. Each GPU type has a queue: workers start when there's work and stop soon after."
+        subtitle="Creations run on RunPod. Each GPU size has a queue: workers start when there's work and stop soon after."
       />
       <ErrorNote error={error} />
 
@@ -64,11 +64,19 @@ export function MachinesPage({ isAdmin }: { isAdmin: boolean }) {
 
       {endpoints.length > 0 && (
         <section className="mb-10">
-          <h2 className="mb-1 text-sm font-semibold uppercase tracking-wide text-muted">GPU types in use</h2>
+          <h2 className="mb-1 text-sm font-semibold uppercase tracking-wide text-muted">GPU sizes</h2>
           <p className="mb-4 text-sm text-muted">
-            Up to {gpus.data?.max_workers_per_gpu ?? 1} at a time per type. A worker waits {duration(keepWarm)} for a next
-            creation before it stops.
+            Each size runs on whichever of its GPUs is free. Up to {gpus.data?.max_workers ?? 1} GPUs at the same time,
+            shared by the sizes as creations need them. A worker waits {duration(keepWarm)} for a next creation before
+            it stops.
           </p>
+          {gpus.data?.worker_cap != null && gpus.data.worker_cap < gpus.data.max_workers && (
+            <p className="mb-4 rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-400">
+              RunPod allows {gpus.data.worker_cap} GPUs at the same time on your account, fewer than the{" "}
+              {gpus.data.max_workers} set in Settings. You can raise the limit in the RunPod console once your balance
+              qualifies.
+            </p>
+          )}
           <div className="space-y-2">
             {endpoints.map((g) => (
               <GpuRow key={g.gpu_type} g={g} isAdmin={isAdmin} busy={busy === `warm-${g.gpu_type}`}
@@ -82,7 +90,7 @@ export function MachinesPage({ isAdmin }: { isAdmin: boolean }) {
 
       <section>
         <h2 className="mb-1 text-sm font-semibold uppercase tracking-wide text-muted">GPU options</h2>
-        <p className="mb-4 text-sm text-muted">How well each GPU type fits a typical creation. Availability changes often.</p>
+        <p className="mb-4 text-sm text-muted">How well each GPU size fits a typical creation. Availability changes often.</p>
         <Card className="mb-4 grid gap-4 p-4 md:grid-cols-4">
           <div><Label>For</Label>
             <Chips name="Kind" value={kind} onChange={(v) => { setKind(v ?? "image"); setModelId(""); if (quality === "high") setQuality("standard"); }}
@@ -213,13 +221,15 @@ function GpuRow({ g, isAdmin, busy, onKeepReady }: { g: GpuEndpoint; isAdmin: bo
   return (
     <Card className="flex flex-wrap items-center gap-4 p-4" data-testid="gpu-type">
       <div className="min-w-48 flex-1">
-        <div className="flex items-center gap-2 font-medium">
-          {g.gpu} <span className="text-sm text-muted">{g.vram_gb} GB · {money(g.price_hourly, 2)}/h while working</span>
+        <div className="flex flex-wrap items-center gap-2 font-medium">
+          {g.gpu} <span className="text-sm text-muted">from {money(g.price_hourly, 2)}/h while working</span>
           {g.status === "error" && <Badge tone="warn">Problem</Badge>}
           {warm && <Badge tone="good"><Flame className="size-3" /> Kept ready {until(g.keep_warm_until)}</Badge>}
         </div>
+        {g.gpus.length > 0 && <div className="mt-1 text-xs text-muted">{g.gpus.join(" · ")}</div>}
         <div className="mt-1 text-xs text-muted">
           {(g.workers_running ?? 0) + (g.workers_idle ?? 0)} running · {g.jobs_waiting ?? 0} waiting
+          {g.max_workers != null ? ` · up to ${g.max_workers} now` : ""}
           {g.last_used_at ? ` · last used ${ago(g.last_used_at)}` : ""}
         </div>
         {g.error && <div className="mt-1 text-xs text-red-500">{g.error}</div>}
@@ -243,11 +253,12 @@ function OptionRow({ c, rank, isAdmin, busy, onKeepReady }: { c: MachineChoice; 
         <div className="text-[10px] uppercase text-muted">fit</div>
       </div>
       <div className="min-w-48 flex-1">
-        <div className="flex items-center gap-2 font-medium">
-          {c.gpu} <span className="text-sm text-muted">{c.vram_gb} GB · {c.region_name}</span>
+        <div className="flex flex-wrap items-center gap-2 font-medium">
+          {c.gpu} <span className="text-sm text-muted">{c.region_name}</span>
           {rank === 0 && <Badge tone="brand"><Zap className="size-3" /> Best pick</Badge>}
           {c.status === "running" && <Badge tone="good">On now</Badge>}
         </div>
+        {c.gpus.length > 0 && <div className="mt-0.5 text-xs text-muted">{c.gpus.join(" · ")}</div>}
         <div className="mt-1 flex flex-wrap gap-1">
           {c.reasons.map((r) => <span key={r} className="rounded panel-2 px-2 py-0.5 text-xs text-muted">{r}</span>)}
         </div>

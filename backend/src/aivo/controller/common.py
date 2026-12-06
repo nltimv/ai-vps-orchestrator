@@ -29,7 +29,8 @@ async def get_offers(app: AppContext, *, max_age_s: float = 60, force: bool = Fa
     oc = app.offers
     if force or not oc.offers or time.monotonic() - oc.fetched_at > max_age_s:
         try:
-            offers = await app.gpus.offers()
+            rs = await app.runtime()
+            offers = await app.gpus.offers(denied=rs.denied_sizes)  # GPU sizes, without the types never to use
             for i, o in enumerate(offers):
                 if o.gpu_class is None:
                     gc = app.catalog.gpu_class_for(o.gpu_model, o.size_slug)
@@ -67,7 +68,7 @@ async def build_context(app: AppContext, session: AsyncSession, rs: RuntimeSetti
             fails[key] = fails.get(key, 0) + w
     p_fail = {k: (fails.get(k, 0) + 1) / (totals[k] + 5) for k in totals}
     est_values = {e.key: e.ewma for e in (await session.execute(select(Estimate))).scalars().all()}
-    # GPU types with a worker up right now (it may still be busy, but takes the next job without a cold start)
+    # GPU sizes with a worker up right now (it may still be busy, but takes the next job without a cold start)
     warm = (
         await session.execute(
             select(Instance.size_slug).where(Instance.provider == "runpod", Instance.state.in_(("ready", "busy")))
@@ -75,7 +76,6 @@ async def build_context(app: AppContext, session: AsyncSession, rs: RuntimeSetti
     ).scalars()
     return Context(
         preference=rs.preference_default,
-        denied_sizes=frozenset(rs.denied_sizes),
         max_price_hourly=rs.max_price_hourly,
         idle_timeout_s=rs.keep_warm_s,
         min_billing_s=0,

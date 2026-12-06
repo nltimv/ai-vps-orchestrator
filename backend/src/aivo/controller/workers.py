@@ -10,6 +10,7 @@ after its last job. Workers report who they are with every job (``WorkerInfo``),
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select, update
@@ -27,8 +28,23 @@ def ts(unix: float | None) -> datetime | None:
     return datetime.fromtimestamp(unix, UTC) if unix else None
 
 
+@dataclass(frozen=True)
+class WorkerGpu:
+    """The GPU a worker actually got (a GPU size runs on several types): billed at its own price."""
+
+    name: str
+    gpu_class: str | None
+    vram_gb: float
+    price_hourly: float
+
+
 async def worker_session(
-    s: AsyncSession, job: Job, info: WorkerInfo, endpoint: GpuEndpoint | None, region: str
+    s: AsyncSession,
+    job: Job,
+    info: WorkerInfo,
+    endpoint: GpuEndpoint | None,
+    region: str,
+    gpu: WorkerGpu | None = None,
 ) -> Instance:
     """The live billing record of this worker, started if this is a new worker (or a worker id RunPod reused)."""
     now = utcnow()
@@ -48,23 +64,46 @@ async def worker_session(
         await _end(s, row, row.idle_since or row.last_contact_at or now)  # the old run of this worker id
         row = None
     if row is None:
-        gpu_name = (info.gpu.name if info.gpu else None) or (endpoint.gpu_name if endpoint else "GPU")
+        # The same worker process whose record aivo closed already: it waited past "keep a GPU waiting", and RunPod
+        # kept it (or brought it back) for this job. Billed again from now: its earlier time is on the closed record.
+        again = (
+            await s.execute(
+                select(Instance.id)
+                .where(
+                    Instance.provider == "runpod",
+                    Instance.provider_instance_id == info.worker_id[:64],
+                    Instance.state == "destroyed",
+                    Instance.create_accepted_at.between(started - timedelta(seconds=5), started + timedelta(seconds=5)),
+                )
+                .limit(1)
+            )
+        ).first()
+        begun = now if again else started
+        gpu_name = (
+            gpu.name if gpu else (info.gpu.name if info.gpu else None) or (endpoint.gpu_name if endpoint else "GPU")
+        )
+        rid = uuid.uuid4()
         row = Instance(
-            id=uuid.uuid4(),
-            name=f"{info.worker_id[:50]}-{int(info.started_at)}"[:80],
+            id=rid,
+            # unique per record: a worker id comes back (and, as above, even the same process)
+            name=f"{info.worker_id[:50]}-{int(begun.timestamp())}-{rid.hex[:6]}",
             provider="runpod",
             provider_instance_id=info.worker_id[:64],
             offer_key=f"runpod:{job.gpu_type}:{region}"[:128],
             size_slug=(job.gpu_type or "unknown")[:64],
             region=region[:32],
-            gpu_class=(endpoint.gpu_class if endpoint else None) or "unknown",
-            gpu_model=(endpoint.gpu_name if endpoint else gpu_name)[:64],
+            gpu_class=(gpu.gpu_class if gpu else None) or (endpoint.gpu_class if endpoint else None) or "unknown",
+            gpu_model=gpu_name[:64],
             vendor="nvidia",
-            vram_gb=float(endpoint.vram_gb) if endpoint else (info.gpu.vram_total_gb if info.gpu else 0),
+            vram_gb=gpu.vram_gb
+            if gpu
+            else float(endpoint.vram_gb)
+            if endpoint
+            else (info.gpu.vram_total_gb if info.gpu else 0),
             ram_gb=0,
-            price_hourly=endpoint.price_hourly if endpoint else 0,
+            price_hourly=gpu.price_hourly if gpu else (endpoint.price_hourly if endpoint else 0),
             state="busy",
-            create_accepted_at=started,
+            create_accepted_at=begun,
             ready_at=now,
             last_contact_at=now,
             endpoint_id=endpoint.id if endpoint else None,

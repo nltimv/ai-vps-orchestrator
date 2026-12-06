@@ -70,10 +70,11 @@ class RegionMeta:
 
 @dataclass(frozen=True)
 class GpuOffer:
-    """One GPU type that jobs can run on (RunPod: its Serverless price per hour of worker time)."""
+    """Where jobs can run: on RunPod a GPU size (sizes.py) with what all its GPUs have at least, and the likely
+    price per hour of worker time (the GPU a worker gets is billed at its own price)."""
 
     provider: str
-    size_slug: str  # RunPod GPU type id, e.g. "NVIDIA L40S"
+    size_slug: str  # RunPod: the GPU size, e.g. "48gb"
     region: str
     gpu_model: str
     gpu_class: str | None
@@ -87,6 +88,7 @@ class GpuOffer:
     vendor: Literal["nvidia", "amd"]
     available: bool = True
     regions_known: bool = True
+    gpus: tuple[str, ...] = ()  # a GPU size: the GPU types it may run on (RunPod picks one with a GPU free)
 
     @property
     def key(self) -> str:

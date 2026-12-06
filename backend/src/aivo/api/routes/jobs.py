@@ -11,7 +11,8 @@ from aivo.api.deps import current_user, get_app, get_session, require_admin
 from aivo.api.schemas import AdminJobOut, EstimateOut, JobCreateIn, JobOut
 from aivo.context import AppContext
 from aivo.controller.lifecycle import transition_job
-from aivo.db.models import Asset, CollectionItem, Job, User
+from aivo.db.models import Asset, CollectionItem, Instance, Job, User
+from aivo.providers.runpod.sizes import BY_ID
 from aivo.safety import can_see, visible
 from aivo.services.jobs import create_job, estimate, job_out
 
@@ -87,9 +88,12 @@ async def admin_jobs(
             )
         ).all()
     )
+    inst_ids = [j.instance_id for j, _ in rows if j.instance_id]
+    gpu_of = dict((await s.execute(select(Instance.id, Instance.gpu_model).where(Instance.id.in_(inst_ids)))).all())
     out = []
     for j, name in rows:
         model = app.catalog.models.get(j.model_id)
+        size = BY_ID.get(j.gpu_type or "")
         out.append(
             AdminJobOut(
                 id=j.id,
@@ -98,7 +102,8 @@ async def admin_jobs(
                 model_name=model.manifest.display_name if model else j.model_id,
                 state=j.state,
                 stage=j.stage,
-                gpu_type=j.gpu_type,
+                # the GPU its worker got, else the GPU size it waits for
+                gpu_type=gpu_of.get(j.instance_id) or (size.label if size else j.gpu_type),
                 error=j.error_message,
                 results=counts.get(j.id, 0),
                 cost_usd=j.attributed_cost_usd,

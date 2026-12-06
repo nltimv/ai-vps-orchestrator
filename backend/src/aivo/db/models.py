@@ -373,8 +373,9 @@ class CostAccrual(Base):
 
 
 class GpuEndpoint(Base):
-    """One RunPod queue-based endpoint per GPU type. Created on first use and kept: an idle endpoint is free,
-    and RunPod keeps a worker ready on a host for it."""
+    """One RunPod queue-based endpoint per GPU size (``gpu_type`` holds the size, e.g. "48gb"), on several GPU
+    pools. Created on first use and kept: an idle endpoint is free, and RunPod keeps a worker ready for it.
+    Rows from before sizes hold a GPU type; their endpoints are removed once nothing runs on them."""
 
     __tablename__ = "gpu_endpoints"
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
@@ -393,6 +394,8 @@ class GpuEndpoint(Base):
     # the endpoint's name at RunPod. Kept: RunPod never frees a name (renamed or deleted endpoints keep their
     # template's), so an endpoint made again for this GPU type may have needed another one
     name: Mapped[str | None] = mapped_column(String(80))
+    # its share of the account's worker limit right now (aivo moves workers to the sizes that have creations)
+    max_workers: Mapped[int | None]
     created_at: Mapped[datetime] = mapped_column(server_default=_now())
     updated_at: Mapped[datetime] = mapped_column(server_default=_now(), onupdate=_now())
     last_used_at: Mapped[datetime | None]

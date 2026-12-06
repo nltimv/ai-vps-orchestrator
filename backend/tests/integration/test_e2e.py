@@ -20,7 +20,9 @@ async def test_image_job_end_to_end(env):
                 "/api/v1/estimate", json={"kind": "image", "prompt": "a red fox in snow", "quality": "draft"}
             )
         ).json()
-        assert est["machine"]["gpu_class"] == "rtx4000ada", est  # the cheapest GPU type that fits
+        # the smallest GPU size that fits; its workers run on any of its GPUs (the RTX 4090 first)
+        assert est["machine"]["gpu"] == "24 GB GPU" and est["machine"]["gpus"] == ["RTX 4090", "RTX A5000"], est
+        assert est["machine"]["gpu_class"] == "rtx4090", est
         assert est["est_cost_usd"] > 0 and est["est_wait_s"] > 0
 
         r = await h.client.post(
@@ -69,9 +71,11 @@ async def test_image_job_end_to_end(env):
         assert gallery["items"][0]["prompt"] == "a red fox in snow"
 
         gpus = (await h.client.get("/api/v1/machines")).json()
-        assert [g["gpu_type"] for g in gpus["gpus"]] == ["NVIDIA RTX 4000 Ada Generation"]
-        assert gpus["gpus"][0]["status"] == "ready"
+        assert [g["gpu_type"] for g in gpus["gpus"]] == ["24gb"]
+        assert gpus["gpus"][0]["status"] == "ready" and gpus["gpus"][0]["gpus"] == ["RTX 4090", "RTX A5000"]
         assert len(gpus["workers"]) == 1 and gpus["workers"][0]["state"] in ("waiting", "working")
+        # the worker is shown and billed as the GPU it actually got
+        assert gpus["workers"][0]["gpu"] == "RTX 4090" and gpus["workers"][0]["price_hourly"] == 1.10
 
         # RunPod's job held only a ticket: no prompt, no picture
         fake = h.runpod
@@ -125,14 +129,14 @@ async def test_one_endpoint_per_gpu_and_workers_are_reused(env):
 
 
 async def test_parallel_jobs_get_their_own_workers(env):
-    async with Harness(env, settings={"max_workers_per_gpu": 2}) as h:
+    async with Harness(env, settings={"max_workers": 2}) as h:
         await h.setup_admin()
         img = {"kind": "image", "prompt": "a cat", "quality": "draft"}
         ids = [(await h.client.post("/api/v1/jobs", json=img)).json()["id"] for _ in range(3)]
         done = [await h.wait_job(i, timeout=60) for i in ids]
         assert all(d["state"] == "succeeded" for d in done), done
         workers = (await h.sql("SELECT count(DISTINCT provider_instance_id) FROM instances"))[0][0]
-        assert workers == 2  # the endpoint's maximum; the third job waited for a free worker
+        assert workers == 2  # the account's limit (GPUs at the same time); the third job waited for a free worker
 
 
 async def test_idle_worker_stops_and_billing_ends(env):
