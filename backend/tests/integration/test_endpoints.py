@@ -5,9 +5,11 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
+import pytest
 from sqlalchemy import text
 
 from aivo.controller.common import get_offers
+from aivo.providers.runpod.catalog import gpu_slug
 from tests.integration.harness import Harness
 
 
@@ -121,10 +123,12 @@ async def test_the_worker_limit_follows_the_creations_across_sizes(env):
         assert all(u[1] == ["workers"] for u in rp.updates)  # sharing changes only the worker counts
 
 
-async def test_a_lower_limit_at_runpod_is_learned_and_creations_still_finish(env):
+@pytest.mark.parametrize("clamps", [False, True], ids=["refuses", "sets-fewer"])
+async def test_a_lower_limit_at_runpod_is_learned_and_creations_still_finish(env, clamps):
+    """Over the account's limit, RunPod refuses the change, or (it isn't known which) sets fewer than asked."""
     from aivo.providers.runpod.fake import FakeRunPod
 
-    rp = FakeRunPod(boot_seconds=env.fake_boot_seconds, job_seconds=2.0, max_workers_total=2)  # they overlap
+    rp = FakeRunPod(boot_seconds=env.fake_boot_seconds, job_seconds=2.0, max_workers_total=2, quota_clamps=clamps)
     async with Harness(env, runpod=rp, settings={"max_workers": 10}) as h:
         await h.setup_admin()
         img = {"kind": "image", "prompt": "a cat", "quality": "draft", "enhance": False}
@@ -174,6 +178,37 @@ async def test_endpoints_from_before_sizes_go_once_nothing_runs_on_them(env):
         assert (await h.sql("SELECT count(*) FROM gpu_endpoints WHERE gpu_type = 'NVIDIA L40S'"))[0][0] == 0
 
 
+async def test_endpoints_from_before_sizes_holding_the_whole_limit_make_room(env):
+    """After the upgrade, the old per-type endpoints hold the account's whole worker limit. RunPod deletes an
+    endpoint only once its workers are 0: aivo must lower them first, or the size endpoints never get a worker."""
+    from aivo.providers.runpod.fake import FakeRunPod
+
+    rp = FakeRunPod(boot_seconds=env.fake_boot_seconds, job_seconds=0.5, max_workers_total=4)
+    async with Harness(env, runpod=rp, settings={"max_workers": 4}) as h:
+        await h.setup_admin()
+        for gpu in ("NVIDIA L40S", "NVIDIA GeForce RTX 4090"):
+            body = {
+                "name": f"aivo-old-{gpu_slug(gpu)}",
+                "type": "QUEUE",
+                "gpu": {"pools": ["ADA_48_PRO"]},
+                "workers": {"min": 0, "max": 2},
+                "env": {"AIVO_DEPLOYMENT_ID": str(h.ctx.deployment_id), "AIVO_GPU_TYPE": gpu},
+            }
+            old = (await rp.create_endpoint(body))["id"]
+            async with h.ctx.sessionmaker() as s, s.begin():
+                await s.execute(
+                    text(
+                        "INSERT INTO gpu_endpoints (id, gpu_type, gpu_name, runpod_id, status, flashboot, vram_gb, "
+                        "price_hourly) VALUES (gen_random_uuid(), :g, :g, :r, 'ready', true, 48, 1.91)"
+                    ),
+                    {"g": gpu, "r": old},
+                )
+        a = (await h.client.post("/api/v1/jobs", json={"kind": "image", "prompt": "a fox", "quality": "draft"})).json()
+        assert (await h.wait_job(a["id"], timeout=30))["state"] == "succeeded"
+        assert all(e.body["env"]["AIVO_GPU_TYPE"] in ("24gb", "48gb", "80gb") for e in rp.endpoints.values())
+        assert (await h.sql("SELECT count(*) FROM gpu_endpoints WHERE gpu_type LIKE 'NVIDIA%'"))[0][0] == 0
+
+
 async def test_an_endpoint_being_made_is_not_swept_away_as_left_over(env):
     """Housekeeping removes endpoints of this deployment that aivo doesn't know. One that RunPod just made, but
     whose record isn't saved yet (another task or process is still at it), must not count as left over."""
@@ -197,3 +232,37 @@ async def test_an_endpoint_being_made_is_not_swept_away_as_left_over(env):
         await h.ctx.controller.housekeeping.endpoints.sync()  # right then
         assert rp.deleted == [], "a new endpoint was deleted as left over"
         assert (await h.wait_job(a["id"]))["state"] == "succeeded"
+
+
+async def test_workers_held_outside_aivo_are_explained_and_creations_start_once_freed(env):
+    """Another endpoint on the RunPod account holds the whole worker limit: the creation waits, the GPUs page says
+    why, and it starts once that endpoint's workers are freed. Then the size keeps one worker allowed."""
+    import asyncio
+
+    from aivo.controller.endpoints import SHARE_NOTE
+    from aivo.providers.runpod.fake import FakeRunPod
+
+    rp = FakeRunPod(boot_seconds=env.fake_boot_seconds, job_seconds=0.5, max_workers_total=2)
+    async with Harness(env, runpod=rp, settings={"max_workers": 2}) as h:
+        await h.setup_admin()
+        other = {"name": "not-aivo", "type": "QUEUE", "gpu": {"pools": ["ADA_24"]}, "workers": {"min": 0, "max": 2}}
+        other_id = (await rp.create_endpoint({**other, "env": {}}))["id"]
+        a = (await h.client.post("/api/v1/jobs", json={"kind": "image", "prompt": "a fox", "quality": "draft"})).json()
+        notes: list[str] = []
+        for _ in range(200):
+            gpus = (await h.client.get("/api/v1/machines")).json()["gpus"]
+            notes = [g["error"] for g in gpus if g["error"]]
+            if notes:
+                break
+            await asyncio.sleep(0.05)
+        assert notes and notes[0].startswith(SHARE_NOTE), notes
+        assert (await h.client.get(f"/api/v1/jobs/{a['id']}")).json()["state"] == "assigned"  # still waiting
+
+        rp.endpoints[other_id].body["workers"]["max"] = 0  # freed in the RunPod console
+        await h.ctx.controller.housekeeping.endpoints.sync()
+        assert (await h.wait_job(a["id"], timeout=30))["state"] == "succeeded"
+        gpus = (await h.client.get("/api/v1/machines")).json()["gpus"]
+        assert [g["error"] for g in gpus] == [None]
+        await h.ctx.controller.housekeeping.endpoints.sync()
+        [ep] = [e for e in rp.endpoints.values() if e.id != other_id]
+        assert ep.body["workers"]["max"] >= 1  # a spare: the next creation starts a worker without a change

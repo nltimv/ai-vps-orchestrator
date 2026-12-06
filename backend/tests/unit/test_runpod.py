@@ -189,6 +189,19 @@ def test_the_worker_limit_goes_to_busy_waiting_then_idle():
     assert share_workers(10, [SizeLoad("24gb", waiting=[t], idle=1)]) == {"24gb": 1}
     # RunPod wanting at least one worker per endpoint
     assert share_workers(10, [SizeLoad("24gb"), SizeLoad("48gb")], floor=1) == {"24gb": 1, "48gb": 1}
+    # with room to spare, every size keeps one worker allowed: its next creation needs no change at RunPod
+    assert share_workers(10, [SizeLoad("24gb"), SizeLoad("48gb"), SizeLoad("80gb")]) == {
+        "24gb": 1,
+        "48gb": 1,
+        "80gb": 1,
+    }
+    # ...smallest size first, and only after the waiting creations and idle workers
+    assert share_workers(3, [SizeLoad("24gb"), SizeLoad("48gb", waiting=[t, t]), SizeLoad("80gb")]) == {
+        "24gb": 1,
+        "48gb": 2,
+        "80gb": 0,
+    }
+    assert share_workers(2, [SizeLoad("24gb"), SizeLoad("48gb", idle=2)]) == {"24gb": 0, "48gb": 2}
 
 
 async def test_endpoint_settings_do_not_follow_stock():
