@@ -34,8 +34,8 @@ Browser ──HTTPS──► frontend (React SPA via nginx) ──/api──► 
 3. **Submit.** The job runner makes sure the GPU size's queue endpoint exists
    (`controller/endpoints.py`: created on first use, kept in step with settings and releases). It mints
    a one-time ticket, stores its hash, and submits a RunPod job whose input is only the ticket. Then it
-   shares the account's worker limit out again (`share_workers`), so the size gets a worker if one is
-   spare.
+   shares the account's worker limit out again (`share_workers`): each size allows at least one worker
+   (`MIN_WORKERS`), and waiting creations get more, oldest first, while the limit has room.
 4. **Work.** RunPod starts a worker, or reuses one waiting on that endpoint. The worker:
    - fetches the job from aivo with the ticket (`/spec`): workflow, model files with download links,
      output shape;

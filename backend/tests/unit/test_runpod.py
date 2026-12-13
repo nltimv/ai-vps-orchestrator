@@ -134,7 +134,10 @@ async def test_one_queue_endpoint_per_gpu_size_without_secrets():
     assert body["mounts"] == {"global": [], "network": [{"volumeId": "vol1"}]} and body["dataCenterIds"] == ["EU-NL-1"]
     assert set(body["env"]) == {"AIVO_DEPLOYMENT_ID", "AIVO_GPU_TYPE"}  # no tokens or keys
     assert em.desired("24gb", rs, warm=True)["workers"] == {**body["workers"], "min": 1, "max": 1}
-    assert em.desired("24gb", rs, warm=False)["workers"]["max"] == 0  # until it gets a share of the workers
+    # a new endpoint allows one worker: its first creation starts one without a change first
+    assert em.desired("24gb", rs, warm=False)["workers"]["max"] == 1
+    # ...or none when other endpoints hold the account's whole limit (sharing gives it workers later)
+    assert em.desired("24gb", rs, warm=False, max_workers=0)["workers"]["max"] == 0
     assert em.config_hash(body) != em.config_hash(em.desired("24gb", rs, warm=True, max_workers=3))
     # a pool whose GPUs the size doesn't use (the A40 has too little RAM) isn't listed at all
     assert em.desired("48gb", rs, warm=False)["gpu"] == {"pools": ["ADA_48_PRO"], "count": 1}
@@ -187,21 +190,19 @@ def test_the_worker_limit_goes_to_busy_waiting_then_idle():
     assert share_workers(1, [small, mid, big]) == {"24gb": 2, "48gb": 2, "80gb": 0}
     # idle workers that a waiting creation will use don't need a slot of their own
     assert share_workers(10, [SizeLoad("24gb", waiting=[t], idle=1)]) == {"24gb": 1}
-    # RunPod wanting at least one worker per endpoint
-    assert share_workers(10, [SizeLoad("24gb"), SizeLoad("48gb")], floor=1) == {"24gb": 1, "48gb": 1}
-    # with room to spare, every size keeps one worker allowed: its next creation needs no change at RunPod
-    assert share_workers(10, [SizeLoad("24gb"), SizeLoad("48gb"), SizeLoad("80gb")]) == {
+    # every size allows at least one worker (MIN_WORKERS): its next creation needs no change at RunPod
+    sizes = [SizeLoad("24gb"), SizeLoad("48gb"), SizeLoad("80gb")]
+    assert share_workers(10, sizes, floor=1) == {"24gb": 1, "48gb": 1, "80gb": 1}
+    # ...which a waiting creation or an idle worker uses first: one creation needs no change
+    assert share_workers(10, [SizeLoad("24gb", waiting=[t]), SizeLoad("48gb", idle=1)], floor=1) == {
         "24gb": 1,
         "48gb": 1,
-        "80gb": 1,
     }
-    # ...smallest size first, and only after the waiting creations and idle workers
-    assert share_workers(3, [SizeLoad("24gb"), SizeLoad("48gb", waiting=[t, t]), SizeLoad("80gb")]) == {
-        "24gb": 1,
-        "48gb": 2,
-        "80gb": 0,
-    }
-    assert share_workers(2, [SizeLoad("24gb"), SizeLoad("48gb", idle=2)]) == {"24gb": 0, "48gb": 2}
+    # ...also in a burst: twelve pictures get the 8 workers the other sizes leave
+    burst = [SizeLoad("24gb", waiting=[t] * 12), SizeLoad("48gb"), SizeLoad("80gb")]
+    assert share_workers(10, burst, floor=1) == {"24gb": 8, "48gb": 1, "80gb": 1}
+    # ...and on top of it, what's busy or kept ready
+    assert share_workers(10, [SizeLoad("24gb", busy=3), SizeLoad("48gb", ready=1)], floor=1) == {"24gb": 3, "48gb": 1}
 
 
 async def test_endpoint_settings_do_not_follow_stock():

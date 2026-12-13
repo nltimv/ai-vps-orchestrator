@@ -44,6 +44,9 @@ ON_A_WORKER = ("preparing", "running", "fetching")
 CAP_KEEP_S = 3600  # how long a worker limit RunPod enforced is kept before the setting is tried again
 ORPHAN_GRACE_S = 600  # an endpoint of this deployment that aivo doesn't know is left alone this long after it's made
 SHARE_NOTE = "RunPod allowed no more workers for this size"  # starts the GPUs page note while that's so
+# every size's endpoint allows at least this many workers, so its next creation starts a worker without a change
+# first. Nothing is billed for it while no worker runs; it only holds that many of the account's limit.
+MIN_WORKERS = 1
 
 
 def _when(value: Any) -> datetime | None:
@@ -67,27 +70,28 @@ class SizeLoad:
 def share_workers(limit: int, loads: list[SizeLoad], floor: int = 0) -> dict[str, int]:
     """Each size's max workers, together at most ``limit`` (unless more are busy than that already).
 
-    In order: workers busy on a creation or kept ready; then waiting creations, oldest first, whatever size they
-    need; then idle workers; then one for each size that has none, in the order given (smallest size first), so
-    its next creation starts a worker without changing the endpoint first. ``floor``: the least an endpoint may
-    have (1 when RunPod refuses 0).
+    In order: workers busy on a creation or kept ready, and at least ``floor`` for each size (MIN_WORKERS); then
+    waiting creations, oldest first, whatever size they need; then idle workers. Waiting creations and idle
+    workers first use what a size's floor allows beyond its busy and kept-ready workers.
     """
-    out = {ld.key: max(ld.busy + ld.ready, floor) for ld in loads}
+    out: dict[str, int] = {}
+    room: dict[str, int] = {}  # allowed by the floor, not used by busy or kept-ready workers
+    for ld in loads:
+        out[ld.key] = max(ld.busy + ld.ready, floor)
+        room[ld.key] = out[ld.key] - ld.busy - ld.ready
     free = limit - sum(out.values())
     for _, key in sorted((t, ld.key) for ld in loads for t in ld.waiting):
-        if free <= 0:
-            break
-        out[key] += 1
-        free -= 1
+        if room[key] > 0:
+            room[key] -= 1
+        elif free > 0:
+            out[key] += 1
+            free -= 1
     for ld in loads:
-        extra = max(0, ld.idle - len(ld.waiting) - ld.ready)  # idle workers that no waiting creation will use
+        # idle workers that no waiting creation will use, beyond what the floor allows
+        extra = max(0, ld.idle - len(ld.waiting) - ld.ready - room[ld.key])
         give = min(extra, max(free, 0))
         out[ld.key] += give
         free -= give
-    for ld in loads:
-        if out[ld.key] == 0 and free > 0:
-            out[ld.key] = 1
-            free -= 1
     return out
 
 
@@ -129,10 +133,11 @@ class EndpointManager:
         name: str | None = None,
         max_workers: int | None = None,
     ) -> dict[str, Any]:
-        """The endpoint for GPU size ``gpu_type``. ``max_workers``: its share of the worker limit right now."""
+        """The endpoint for GPU size ``gpu_type``. ``max_workers``: its share of the worker limit right now (None:
+        MIN_WORKERS, as a new endpoint gets)."""
         env = self.app.env
         gpus = self.app.gpus
-        least = 1 if warm else self.app.endpoint_state.least_max
+        share = MIN_WORKERS if max_workers is None else max_workers
         body: dict[str, Any] = {
             "name": name or self.name_for(gpu_type),
             "type": "QUEUE",
@@ -140,7 +145,7 @@ class EndpointManager:
             "gpu": gpus.gpu_selection(gpu_type, rs.denied_sizes),
             "workers": {
                 "min": 1 if warm else 0,
-                "max": max(least, max_workers if max_workers is not None else least),
+                "max": max(1, share) if warm else share,
                 "idleTimeout": max(5, min(3600, rs.keep_warm_s)),
                 "initTimeout": 1800,
             },
@@ -212,10 +217,11 @@ class EndpointManager:
                             # the plan's FlashBoot endpoints are taken: this one starts without it
                             log.info("RunPod allows no more FlashBoot endpoints; %s goes without (%s)", gpu_type, e)
                             flashboot = False
-                        elif body["workers"]["max"] == 0 and app.endpoint_state.least_max == 0:
-                            # a new endpoint starts with no workers (sharing gives it some); RunPod may want one
-                            log.info("RunPod refused an endpoint with no workers allowed (%s); keeping at least 1", e)
-                            app.endpoint_state.least_max = 1
+                        elif isinstance(e, QuotaError) and share != 0 and not warm:
+                            # other endpoints hold the account's whole worker limit: start with none allowed;
+                            # sharing gives it its workers once some are free
+                            log.info("RunPod allows no more workers now (%s); %s starts with none", e, gpu_type)
+                            share = 0
                         else:
                             raise
                         body = self.desired(gpu_type, rs, warm=warm, flashboot=flashboot, name=name, max_workers=share)
@@ -398,7 +404,7 @@ class EndpointManager:
                 .scalars()
                 .all()
             )
-            rows.sort(key=lambda r: list(BY_ID).index(r.gpu_type))  # smallest size first: it gets a spare first
+            rows.sort(key=lambda r: list(BY_ID).index(r.gpu_type))  # smallest size first: the same order every time
             ids = [r.id for r in rows]
             jobs = (
                 await s.execute(
@@ -446,8 +452,8 @@ class EndpointManager:
             if st.worker_cap is not None and time.monotonic() > st.worker_cap_until:
                 st.worker_cap = None
             limit = max(1, rs.max_workers if st.worker_cap is None else min(rs.max_workers, st.worker_cap))
-            target = share_workers(limit, loads, floor=st.least_max)
-            have = {str(r.id): r.max_workers if r.max_workers is not None else st.least_max for r in rows}
+            target = share_workers(limit, loads, floor=MIN_WORKERS)
+            have = {str(r.id): r.max_workers if r.max_workers is not None else MIN_WORKERS for r in rows}
             for row in sorted(rows, key=lambda r: target[str(r.id)] - have[str(r.id)]):  # lower first
                 key = str(row.id)
                 if target[key] == have[key]:
@@ -469,13 +475,9 @@ class EndpointManager:
                 except QuotaError as e:
                     got, refused = None, str(e)
                 except Exception as e:
-                    if target[key] == 0 and st.least_max == 0:
-                        st.least_max = 1  # RunPod wants at least one worker allowed per endpoint
-                        log.info("RunPod refused an endpoint with no workers allowed (%s); keeping at least 1", e)
-                    else:
-                        log.warning("could not change the workers of %s: %s", row.gpu_type, e)
-                        if target[key] > have[key]:
-                            await self._note(row, f"{SHARE_NOTE}: {e}")
+                    log.warning("could not change the workers of %s: %s", row.gpu_type, e)
+                    if target[key] > have[key]:
+                        await self._note(row, f"{SHARE_NOTE}: {e}")
                     continue
                 if refused is None:
                     have[key] = want

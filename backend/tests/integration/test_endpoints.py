@@ -265,4 +265,4 @@ async def test_workers_held_outside_aivo_are_explained_and_creations_start_once_
         assert [g["error"] for g in gpus] == [None]
         await h.ctx.controller.housekeeping.endpoints.sync()
         [ep] = [e for e in rp.endpoints.values() if e.id != other_id]
-        assert ep.body["workers"]["max"] >= 1  # a spare: the next creation starts a worker without a change
+        assert ep.body["workers"]["max"] >= 1  # the minimum: the next creation starts a worker without a change

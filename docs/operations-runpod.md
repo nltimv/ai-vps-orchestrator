@@ -25,10 +25,11 @@ quicker. With three endpoints, all of them get FlashBoot (plans allow it on thre
 
 **GPUs at the same time are shared by the sizes.** RunPod's account limit counts the max workers of all
 endpoints together. aivo gives each size what its creations need, up to *GPUs at the same time*
-(Settings → GPUs; set it to your account's limit, or less). In order: workers busy on a creation and
-those kept ready, then waiting creations (oldest first), then idle workers, then one for each size that
-has none, while there's room: its next creation starts a worker without the endpoint being changed first.
-Six pictures in a row get six workers; a video after them gets one as soon as a picture's worker is free.
+(Settings → GPUs; set it to your account's limit, or less). Each size always allows at least one worker,
+so its next creation starts a worker without the endpoint being changed first. That costs nothing while no
+worker runs, but holds one of the limit per size: with three sizes and a limit of 10, one size gets at most
+8 workers at once. Then, in order: workers busy on a creation and those kept ready, waiting creations (oldest
+first), and idle workers. Six pictures in a row get six workers; a video after them gets one right away.
 Changing an endpoint's worker count makes no new RunPod release. If RunPod refuses more workers (or sets
 fewer than asked), aivo remembers its limit for an hour, and the GPUs page says so, with RunPod's reason on
 the size that waits.
@@ -214,7 +215,7 @@ Only model files are stored on a volume, never creations.
 - **Every size's endpoint is at 0 max workers, and creations end at "waiting for a GPU"** (before this was
   fixed): the first worker's start took longer than *Try a bigger GPU if none is free after*. aivo moved the
   creation to the next size and lowered the old one to 0 workers, which stopped its starting worker, and so
-  on for every size. aivo now waits while a worker starts, and keeps one worker allowed per size.
+  on for every size. aivo now waits while a worker starts, and each size always allows at least one worker.
 - **A size's endpoint has 0 max workers and its creations wait**: RunPod allows no more workers on the
   account. The GPUs page shows RunPod's reason on that size. Usually other endpoints hold the limit:
   - endpoints outside aivo on the same RunPod account: lower their max workers, or raise the account's
