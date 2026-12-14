@@ -86,3 +86,12 @@ def test_the_music_workflow_sets_every_input_comfyui_requires():
     assert set(enc["inputs"]) == ACE15_INPUTS  # and nothing it no longer takes (lyrics_strength)
     assert enc["inputs"]["keyscale"].endswith("minor") and enc["inputs"]["language"] == "en"
     assert pl.model.manifest.max_batch == 1  # one song per run: each its own plan, seed and key
+
+
+def test_the_music_workflow_samples_as_ace_step_15_was_trained():
+    """ACE-Step 1.5 takes timesteps 0..1 (ComfyUI: multiplier 1.0, shift 3; ModelSamplingAuraFlow in its own
+    templates). ModelSamplingSD3 sets a multiplier of 1000, right for ACE-Step 1.0: songs came out as a dull,
+    boomy drone (almost all their energy below 150 Hz, seen on RunPod)."""
+    wf = CAT.get("ace-step-15").workflows["t2m"]
+    [sampling] = [n for n in wf.values() if isinstance(n, dict) and "ModelSampling" in n.get("class_type", "")]
+    assert sampling["class_type"] == "ModelSamplingAuraFlow" and sampling["inputs"]["shift"] == 3.0
