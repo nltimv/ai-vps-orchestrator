@@ -29,6 +29,22 @@ async def test_no_worker_in_time_moves_to_the_next_gpu_type(env):
         assert attempts[1][1] == "capacity" and attempts[0][0] == attempts[1][0] != attempts[-1][0]
 
 
+async def test_a_slow_first_start_is_not_taken_for_no_gpu(env):
+    """A worker's first start on a host downloads the whole worker image: it can take longer than "Try a bigger GPU
+    if none is free after". Moving on then lowered the size to 0 workers, which stopped its starting worker, and
+    so on for every size: no worker ever started (seen on RunPod)."""
+    from aivo.providers.runpod.fake import FakeRunPod
+
+    rp = FakeRunPod(boot_seconds=3.0, job_seconds=0.3)  # starting takes longer than the fallback wait below
+    async with Harness(env, runpod=rp, settings={"gpu_fallback_after_s": 1}) as h:
+        await h.setup_admin()
+        j = (await h.client.post("/api/v1/jobs", json=IMG)).json()
+        done = await h.wait_job(j["id"], timeout=30)
+        assert done["state"] == "succeeded", done
+        [ep] = rp.endpoints.values()  # it stayed with its size: no other endpoint was needed
+        assert [x.status for x in ep.jobs] == ["COMPLETED"]
+
+
 async def test_no_gpu_anywhere_waits_then_fails(env):
     async with Harness(env, settings={"gpu_fallback_after_s": 1, "capacity_wait_max_s": 4}) as h:
         await h.setup_admin()

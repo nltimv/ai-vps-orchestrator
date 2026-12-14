@@ -38,7 +38,6 @@ class EndpointState:
     locks: dict[str, Any] = field(default_factory=dict)  # asyncio.Lock per endpoint, and for sharing workers
     worker_cap: int | None = None  # RunPod refused more workers than this (its account limit is lower)
     worker_cap_until: float = 0.0  # then try the setting again (the limit may have been raised)
-    least_max: int = 0  # 1 once RunPod refused an endpoint with no workers allowed
 
 
 @dataclass

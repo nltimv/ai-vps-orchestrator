@@ -34,8 +34,8 @@ Browser ──HTTPS──► frontend (React SPA via nginx) ──/api──► 
 3. **Submit.** The job runner makes sure the GPU size's queue endpoint exists
    (`controller/endpoints.py`: created on first use, kept in step with settings and releases). It mints
    a one-time ticket, stores its hash, and submits a RunPod job whose input is only the ticket. Then it
-   shares the account's worker limit out again (`share_workers`), so the size gets a worker if one is
-   spare.
+   shares the account's worker limit out again (`share_workers`): each size allows at least one worker
+   (`MIN_WORKERS`), and waiting creations get more, oldest first, while the limit has room.
 4. **Work.** RunPod starts a worker, or reuses one waiting on that endpoint. The worker:
    - fetches the job from aivo with the ticket (`/spec`): workflow, model files with download links,
      output shape;
@@ -59,7 +59,10 @@ Browser ──HTTPS──► frontend (React SPA via nginx) ──/api──► 
 ## When things go wrong
 - **No worker takes the job** within `gpu_fallback_after_s`: the runner cancels it at RunPod and moves
   the job to the next bigger GPU size on its list, with a new ticket. When the list is used up, the job waits
-  and is placed again, until `capacity_wait_max_s`.
+  and is placed again, until `capacity_wait_max_s`. Not while RunPod reports a worker of that endpoint as
+  starting or ready (`/health`: `initializing`, `idle`, `ready`): a first start downloads the worker image,
+  which can take longer, and moving on would stop that worker. The runner then waits up to 30 minutes more
+  (RunPod's own limit on a worker's start).
 - **A worker dies mid-job:** RunPod retries the job on another worker. That worker fetches the job
   again (`/spec`), and anything the first one delivered is discarded.
 - **Out of GPU memory:** the job goes back into aivo's queue with a higher memory floor, so it lands on

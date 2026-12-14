@@ -43,6 +43,10 @@ ACTIVE = ("assigned", "preparing", "running", "fetching")
 ON_A_WORKER = ("preparing", "running", "fetching")
 CAP_KEEP_S = 3600  # how long a worker limit RunPod enforced is kept before the setting is tried again
 ORPHAN_GRACE_S = 600  # an endpoint of this deployment that aivo doesn't know is left alone this long after it's made
+SHARE_NOTE = "RunPod allowed no more workers for this size"  # starts the GPUs page note while that's so
+# every size's endpoint allows at least this many workers, so its next creation starts a worker without a change
+# first. Nothing is billed for it while no worker runs; it only holds that many of the account's limit.
+MIN_WORKERS = 1
 
 
 def _when(value: Any) -> datetime | None:
@@ -66,18 +70,25 @@ class SizeLoad:
 def share_workers(limit: int, loads: list[SizeLoad], floor: int = 0) -> dict[str, int]:
     """Each size's max workers, together at most ``limit`` (unless more are busy than that already).
 
-    In order: workers busy on a creation or kept ready; then waiting creations, oldest first, whatever size they
-    need; then idle workers. ``floor``: the least an endpoint may have (1 when RunPod refuses 0).
+    In order: workers busy on a creation or kept ready, and at least ``floor`` for each size (MIN_WORKERS); then
+    waiting creations, oldest first, whatever size they need; then idle workers. Waiting creations and idle
+    workers first use what a size's floor allows beyond its busy and kept-ready workers.
     """
-    out = {ld.key: max(ld.busy + ld.ready, floor) for ld in loads}
+    out: dict[str, int] = {}
+    room: dict[str, int] = {}  # allowed by the floor, not used by busy or kept-ready workers
+    for ld in loads:
+        out[ld.key] = max(ld.busy + ld.ready, floor)
+        room[ld.key] = out[ld.key] - ld.busy - ld.ready
     free = limit - sum(out.values())
     for _, key in sorted((t, ld.key) for ld in loads for t in ld.waiting):
-        if free <= 0:
-            break
-        out[key] += 1
-        free -= 1
+        if room[key] > 0:
+            room[key] -= 1
+        elif free > 0:
+            out[key] += 1
+            free -= 1
     for ld in loads:
-        extra = max(0, ld.idle - len(ld.waiting) - ld.ready)  # idle workers that no waiting creation will use
+        # idle workers that no waiting creation will use, beyond what the floor allows
+        extra = max(0, ld.idle - len(ld.waiting) - ld.ready - room[ld.key])
         give = min(extra, max(free, 0))
         out[ld.key] += give
         free -= give
@@ -122,10 +133,11 @@ class EndpointManager:
         name: str | None = None,
         max_workers: int | None = None,
     ) -> dict[str, Any]:
-        """The endpoint for GPU size ``gpu_type``. ``max_workers``: its share of the worker limit right now."""
+        """The endpoint for GPU size ``gpu_type``. ``max_workers``: its share of the worker limit right now (None:
+        MIN_WORKERS, as a new endpoint gets)."""
         env = self.app.env
         gpus = self.app.gpus
-        least = 1 if warm else self.app.endpoint_state.least_max
+        share = MIN_WORKERS if max_workers is None else max_workers
         body: dict[str, Any] = {
             "name": name or self.name_for(gpu_type),
             "type": "QUEUE",
@@ -133,7 +145,7 @@ class EndpointManager:
             "gpu": gpus.gpu_selection(gpu_type, rs.denied_sizes),
             "workers": {
                 "min": 1 if warm else 0,
-                "max": max(least, max_workers if max_workers is not None else least),
+                "max": max(1, share) if warm else share,
                 "idleTimeout": max(5, min(3600, rs.keep_warm_s)),
                 "initTimeout": 1800,
             },
@@ -169,7 +181,8 @@ class EndpointManager:
         gpu_type = offer.size_slug
         if gpu_type not in BY_ID:
             raise ConfigError(f"unknown GPU size {gpu_type}")
-        async with self._lock(gpu_type):
+        # also the sharing lock: its share must not change meanwhile, or a stale one is sent or saved
+        async with self._lock(gpu_type), self._lock("share"):
             app = self.app
             rs = await app.runtime()
             if not app.gpus.types:
@@ -204,10 +217,11 @@ class EndpointManager:
                             # the plan's FlashBoot endpoints are taken: this one starts without it
                             log.info("RunPod allows no more FlashBoot endpoints; %s goes without (%s)", gpu_type, e)
                             flashboot = False
-                        elif body["workers"]["max"] == 0 and app.endpoint_state.least_max == 0:
-                            # a new endpoint starts with no workers (sharing gives it some); RunPod may want one
-                            log.info("RunPod refused an endpoint with no workers allowed (%s); keeping at least 1", e)
-                            app.endpoint_state.least_max = 1
+                        elif isinstance(e, QuotaError) and share != 0 and not warm:
+                            # other endpoints hold the account's whole worker limit: start with none allowed;
+                            # sharing gives it its workers once some are free
+                            log.info("RunPod allows no more workers now (%s); %s starts with none", e, gpu_type)
+                            share = 0
                         else:
                             raise
                         body = self.desired(gpu_type, rs, warm=warm, flashboot=flashboot, name=name, max_workers=share)
@@ -319,20 +333,21 @@ class EndpointManager:
                 if self.config_hash(want) != row.config_hash and row.id not in busy:
                     await self.ensure(offer)
                     continue
-                live = await app.runpod.get_endpoint(row.runpod_id)
-                if live is None:  # deleted in the RunPod console: made again on next use
+                async with self._lock("share"):  # the share isn't changed meanwhile
+                    live = await app.runpod.get_endpoint(row.runpod_id)
                     async with app.sessionmaker() as s, s.begin():
                         r = (await s.execute(select(GpuEndpoint).where(GpuEndpoint.id == row.id))).scalar_one()
-                        r.runpod_id, r.config_hash, r.status = None, None, "creating"
-                        r.name = None  # a new one gets the usual name if RunPod still has it free, or a numbered one
-                        r.max_workers = None
-                    continue
-                have = (live.get("workers") or {}).get("max")
-                if have is not None and int(have) != row.max_workers:
-                    # RunPod changed it (it lowers the workers of endpoints unused for days): share again from there
-                    async with app.sessionmaker() as s, s.begin():
-                        r = (await s.execute(select(GpuEndpoint).where(GpuEndpoint.id == row.id))).scalar_one()
-                        r.max_workers = int(have)
+                        if live is None:  # deleted in the RunPod console: made again on next use
+                            r.runpod_id, r.config_hash, r.status = None, None, "creating"
+                            r.name = None  # a new one gets the usual name if RunPod has it free, or a numbered one
+                            r.max_workers = None
+                            continue
+                        have = (live.get("workers") or {}).get("max")
+                        if have is not None and int(have) != r.max_workers:
+                            # RunPod changed it (it lowers the workers of endpoints unused for days, and to 0 after
+                            # a week): share again from there
+                            log.info("%s: RunPod has %s max worker(s), aivo had %s", r.gpu_type, have, r.max_workers)
+                            r.max_workers = int(have)
             except Exception as e:
                 log.warning("could not sync endpoint %s: %s", row.gpu_type, e)
         await self.rebalance()
@@ -360,10 +375,14 @@ class EndpointManager:
                 continue
             try:
                 if row.runpod_id:
-                    await app.runpod.delete_endpoint(row.runpod_id)
+                    await self._remove(row.runpod_id)
                     log.info("removed RunPod endpoint %s for %s: aivo uses GPU sizes now", row.runpod_id, row.gpu_type)
             except Exception as e:
                 log.warning("could not remove endpoint %s (%s): %s", row.runpod_id, row.gpu_type, e)
+                async with app.sessionmaker() as s, s.begin():
+                    r = (await s.execute(select(GpuEndpoint).where(GpuEndpoint.id == row.id))).scalar_one_or_none()
+                    if r is not None:
+                        r.error = f"Couldn't remove this old endpoint at RunPod (aivo keeps trying): {e}"[:1000]
                 left += 1
                 continue
             async with app.sessionmaker() as s, s.begin():
@@ -385,6 +404,7 @@ class EndpointManager:
                 .scalars()
                 .all()
             )
+            rows.sort(key=lambda r: list(BY_ID).index(r.gpu_type))  # smallest size first: the same order every time
             ids = [r.id for r in rows]
             jobs = (
                 await s.execute(
@@ -432,8 +452,8 @@ class EndpointManager:
             if st.worker_cap is not None and time.monotonic() > st.worker_cap_until:
                 st.worker_cap = None
             limit = max(1, rs.max_workers if st.worker_cap is None else min(rs.max_workers, st.worker_cap))
-            target = share_workers(limit, loads, floor=st.least_max)
-            have = {str(r.id): r.max_workers if r.max_workers is not None else st.least_max for r in rows}
+            target = share_workers(limit, loads, floor=MIN_WORKERS)
+            have = {str(r.id): r.max_workers if r.max_workers is not None else MIN_WORKERS for r in rows}
             for row in sorted(rows, key=lambda r: target[str(r.id)] - have[str(r.id)]):  # lower first
                 key = str(row.id)
                 if target[key] == have[key]:
@@ -445,41 +465,66 @@ class EndpointManager:
                         row.gpu_type, rs, warm=warm, flashboot=row.flashboot, name=row.name, max_workers=n
                     )
 
-                body = body_for(target[key])
+                rid = str(row.runpod_id)
+                want = body_for(target[key])["workers"]["max"]
+                refused: str | None = None
                 try:
-                    await app.runpod.update_endpoint(str(row.runpod_id), {"workers": body["workers"]})
+                    got: int | None = await self._ask(rid, body_for(target[key]))
+                    if got is not None and got < want:  # accepted, but RunPod kept fewer than asked
+                        refused = f"RunPod set {got} max worker(s) when asked for {want}"
                 except QuotaError as e:
-                    # the account allows fewer: as many as RunPod accepts, one step down at a time
-                    body = None
+                    got, refused = None, str(e)
+                except Exception as e:
+                    log.warning("could not change the workers of %s: %s", row.gpu_type, e)
+                    if target[key] > have[key]:
+                        await self._note(row, f"{SHARE_NOTE}: {e}")
+                    continue
+                if refused is None:
+                    have[key] = want
+                    await self._keep_share(row, body_for(target[key]))
+                    continue
+                if got is None:  # refused outright: as many as RunPod accepts, one step down at a time
                     for n in range(target[key] - 1, have[key], -1):
                         try:
-                            await app.runpod.update_endpoint(str(row.runpod_id), {"workers": body_for(n)["workers"]})
-                            body = body_for(n)
-                            break
+                            said = await self._ask(rid, body_for(n))
                         except QuotaError:
                             continue
-                    if body is not None:
-                        have[key] = body["workers"]["max"]
-                        await self._keep_share(row, body)
-                    if not old_left:  # endpoints from before sizes hold part of the limit: don't learn from that
-                        st.worker_cap, st.worker_cap_until = sum(have.values()), time.monotonic() + CAP_KEEP_S
-                        log.warning("RunPod allows %s workers at the same time on this account: %s", st.worker_cap, e)
-                    break
-                except Exception as e:
-                    if target[key] == 0 and st.least_max == 0:
-                        st.least_max = 1  # RunPod wants at least one worker allowed per endpoint
-                        log.info("RunPod refused an endpoint with no workers allowed (%s); keeping at least 1", e)
-                    else:
-                        log.warning("could not change the workers of %s: %s", row.gpu_type, e)
-                    continue
-                have[key] = body["workers"]["max"]
-                await self._keep_share(row, body)
+                        got = body_for(n)["workers"]["max"] if said is None else said
+                        break
+                if got is not None and got != have[key]:
+                    have[key] = got
+                    await self._keep_share(row, body_for(got))
+                log.warning("RunPod allowed no more workers for %s (%s at most): %s", row.gpu_type, have[key], refused)
+                if target[key] > have[key]:
+                    await self._note(
+                        row,
+                        f"{SHARE_NOTE}: {refused}. Its creations wait until a worker of another size is free, or "
+                        "until endpoints outside aivo free some of your RunPod account's workers.",
+                    )
+                if not old_left:  # endpoints from before sizes hold part of the limit: don't learn from that
+                    st.worker_cap, st.worker_cap_until = sum(have.values()), time.monotonic() + CAP_KEEP_S
+                    log.warning("RunPod allows %s workers at the same time on this account", st.worker_cap)
+                break
+
+    async def _ask(self, runpod_id: str, body: dict[str, Any]) -> int | None:
+        """Send an endpoint's worker settings. Returns the max workers RunPod says it has now (None: not said)."""
+        resp = await self.app.runpod.update_endpoint(runpod_id, {"workers": body["workers"]})
+        got = ((resp or {}).get("workers") or {}).get("max")
+        return None if got is None else int(got)
 
     async def _keep_share(self, row: GpuEndpoint, body: dict[str, Any]) -> None:
         async with self.app.sessionmaker() as s, s.begin():
             r = (await s.execute(select(GpuEndpoint).where(GpuEndpoint.id == row.id))).scalar_one()
             r.max_workers, r.config_hash = body["workers"]["max"], self.config_hash(body)
+            if r.error and r.error.startswith(SHARE_NOTE):
+                r.error = None
         log.info("%s: %s worker(s) at most", row.gpu_type, body["workers"]["max"])
+
+    async def _note(self, row: GpuEndpoint, message: str) -> None:
+        """Shown on the GPUs page (admins): why this size gets no more workers."""
+        async with self.app.sessionmaker() as s, s.begin():
+            r = (await s.execute(select(GpuEndpoint).where(GpuEndpoint.id == row.id))).scalar_one()
+            r.error = message[:1000]
 
     async def _delete_orphans(self, known: set[str]) -> None:
         dep = str(self.app.deployment_id)
@@ -499,6 +544,18 @@ class EndpointManager:
                 continue
             log.warning("deleting RunPod endpoint %s (%s): aivo no longer uses it", ep.get("id"), ep.get("name"))
             try:
-                await self.app.runpod.delete_endpoint(str(ep["id"]))
+                await self._remove(str(ep["id"]))
             except Exception as e:
                 log.warning("could not delete endpoint %s: %s", ep.get("id"), e)
+
+    async def _remove(self, runpod_id: str) -> None:
+        """Delete an endpoint at RunPod. RunPod deletes one only once its min and max workers are 0, so they're
+        lowered first: that also gives its share of the account's worker limit back, even if the delete fails."""
+        app = self.app
+        live = await app.runpod.get_endpoint(runpod_id)
+        if live is None:
+            return
+        workers = live.get("workers") or {}
+        if workers.get("min") or workers.get("max"):
+            await app.runpod.update_endpoint(runpod_id, {"workers": {**workers, "min": 0, "max": 0}})
+        await app.runpod.delete_endpoint(runpod_id)

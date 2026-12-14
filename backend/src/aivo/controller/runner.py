@@ -31,6 +31,9 @@ log = logging.getLogger(__name__)
 ACTIVE = ("assigned", "preparing", "running", "fetching")
 # how long after RunPod says "completed" the worker's own report may still be on its way
 COMPLETION_GRACE_S = 60
+# how much longer than "Try a bigger GPU if none is free after" a creation waits while a worker is starting for
+# it: RunPod's own limit on a worker's start (the endpoint's initTimeout)
+START_WAIT_S = 1800
 
 
 def ticket_hash(token: str) -> str:
@@ -198,6 +201,11 @@ class JobRunner:
         if status == "IN_QUEUE":
             waited = (now - job.submitted_at).total_seconds() if job.submitted_at else 0
             if job.state == "assigned" and waited > rs.gpu_fallback_after_s:
+                if waited < rs.gpu_fallback_after_s + START_WAIT_S and await self._worker_coming(job):
+                    # RunPod found a GPU and its worker is starting (or is just ready): a first start on a host
+                    # downloads the whole worker image, which can take longer than the fallback wait. Moving on
+                    # would stop that worker.
+                    return None
                 await self.app.runpod.cancel(str(job.endpoint_runpod_id), str(job.runpod_job_id))
                 offers = await get_offers(self.app)
                 offer = offer_for(offers, job.gpu_type or "")
@@ -229,6 +237,18 @@ class JobRunner:
                     job.id, "failed", "lost", f"{FRIENDLY_ERRORS['lost']} ({detail})" if detail else None
                 )
         return None
+
+    async def _worker_coming(self, job: Job) -> bool:
+        """Whether a worker of the job's endpoint is starting (RunPod's ``initializing``) or ready for a job
+        (``idle``, ``ready``: about to take it), as opposed to every worker being busy, or none having a GPU
+        (``throttled``, or no worker at all)."""
+        try:
+            h = await asyncio.wait_for(self.app.runpod.health(str(job.endpoint_runpod_id)), 10)
+        except Exception as e:
+            log.info("job %s: could not read the endpoint's workers: %s", job.id, e)
+            return False
+        w = (h or {}).get("workers") or {}
+        return any(int(w.get(k) or 0) > 0 for k in ("initializing", "idle", "ready"))
 
     async def _cancel(self, job: Job) -> None:
         if job.runpod_job_id and job.endpoint_runpod_id:

@@ -104,6 +104,7 @@ class FakeRunPod:
         max_workers_total: int = 5,
         flashboot_limit: int | None = None,
         linger_s: float = 0.0,
+        quota_clamps: bool = False,
         tick_s: float = 0.05,
         progress_every_s: float = 0.2,
     ):
@@ -115,6 +116,8 @@ class FakeRunPod:
         self.flashboot_limit = flashboot_limit  # like RunPod plans: FlashBoot on at most this many endpoints
         # RunPod often keeps a worker (the same process) a while past its idle timeout and gives it the next job
         self.linger_s = linger_s
+        # over the worker limit, set what's left instead of refusing (RunPod's behaviour here isn't known)
+        self.quota_clamps = quota_clamps
         self.tick_s = tick_s
         self.progress_every_s = progress_every_s
         self.endpoints: dict[str, FakeEndpoint] = {}
@@ -231,13 +234,20 @@ class FakeRunPod:
         if "workers" in body:  # like RunPod: the max workers of all endpoints together are limited
             others = sum(e.body["workers"]["max"] for e in self.endpoints.values() if e.id != endpoint_id)
             if others + int(body["workers"].get("max", ep.body["workers"]["max"])) > self.max_workers_total:
-                raise QuotaError("HTTP 400: max workers limit exceeded for your account", http_status=400)
+                if not self.quota_clamps:
+                    raise QuotaError("HTTP 400: max workers limit exceeded for your account", http_status=400)
+                left = max(0, self.max_workers_total - others)
+                body = {**body, "workers": {**body["workers"], "max": left}}
         self.updates.append((endpoint_id, sorted(body)))
         for k, v in body.items():
             ep.body[k] = {**ep.body.get(k, {}), **v} if isinstance(v, dict) and k == "workers" else v
         return ep.as_json()
 
     async def delete_endpoint(self, endpoint_id: str) -> None:
+        ep = self.endpoints.get(endpoint_id)
+        if ep is not None and (ep.body["workers"].get("min") or ep.body["workers"].get("max")):
+            # like RunPod: min and max workers must be 0 before an endpoint can be deleted
+            raise ConfigError("HTTP 400: set the endpoint's min and max workers to 0 before deleting it")
         ep = self.endpoints.pop(endpoint_id, None)
         if ep is not None:
             await self._stop_workers(ep)
