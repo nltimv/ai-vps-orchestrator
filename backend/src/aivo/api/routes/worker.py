@@ -21,11 +21,12 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aivo.api.deps import get_app, get_session
-from aivo.catalog.presets import describe
+from aivo.catalog.presets import describe, writes_lyrics
 from aivo.context import AppContext
 from aivo.controller.common import record_phase, update_estimate, utcnow
 from aivo.controller.jobspec import (
     FRIENDLY_ERRORS,
+    accept_lyrics,
     accept_rewrite,
     download_error,
     friendly_from_job,
@@ -232,17 +233,20 @@ async def prompt(
     rw = app.catalog.rewriter
     fp = friendly_from_job(app, job)
     mf = app.catalog.get(job.model_id).manifest
-    fallback = describe(app.catalog, mf, fp)
+    lyrics = writes_lyrics(app.catalog, mf, fp)  # the language model wrote a song's lyrics
+    fallback = "[instrumental]" if lyrics else describe(app.catalog, mf, fp)
+    accept = accept_lyrics if lyrics else accept_rewrite
     text, why = (
-        (None, "rewriting is off")
-        if rw is None
-        else accept_rewrite(rw, body.text, adult=bool(job.adult), original=fp.prompt)
+        (None, "rewriting is off") if rw is None else accept(rw, body.text, adult=bool(job.adult), original=fp.prompt)
     )
     if body.error and text is None:
         why = f"the language model failed: {body.error[:200]}"
     took = f" in {body.seconds:.1f} s" if body.seconds is not None else ""
     which = f" {body.index + 1}" if body.index else ""
-    note = f"description{which} improved{took}" if text else f"kept the description{which} as written: {why}"
+    if lyrics:
+        note = f"lyrics{which} written{took}" if text else f"song{which} made without singing: {why}"
+    else:
+        note = f"description{which} improved{took}" if text else f"kept the description{which} as written: {why}"
     _append_log(job, [LogLine(seq=0, ts=utcnow().timestamp(), source="aivo", text=note)])
     keep_prompt_used(app, job, max(0, min(body.index, 63)), text)
     await s.commit()

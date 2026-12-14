@@ -57,6 +57,18 @@ _AGE = re.compile(
 )
 
 
+# ages spelled out ("fifteen years old", "zestien jaar oud"): only with "years old" and the like, so that
+# "for two years" in a song isn't caught
+_UNDER_18 = (
+    "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|"
+    "een|één|twee|drie|vier|vijf|zes|zeven|acht|negen|tien|elf|twaalf|dertien|veertien|vijftien|zestien|zeventien"
+)
+_WORD_AGE = re.compile(
+    rf"(?<!\w)(?:{_UNDER_18})(?:\s|-)*(?:years?(?:\s|-)*old|jaar\s+oud|jarige?)(?!\w)",
+    re.IGNORECASE,
+)
+
+
 def adult_ok(user: User, rs: RuntimeSettings) -> bool:
     return bool(rs.adult_content_enabled and user.adult_allowed)
 
@@ -72,7 +84,7 @@ def can_see(job: Job, user: User, rs: RuntimeSettings) -> bool:
 
 def minors_mentioned(text: str) -> str | None:
     """The first word or age in ``text`` that points at a minor, if any."""
-    m = _WORDS.search(text) or _AGE.search(text)
+    m = _WORDS.search(text) or _AGE.search(text) or _WORD_AGE.search(text)
     return m.group(0) if m else None
 
 

@@ -14,11 +14,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from aivo.catalog.music import music_meta
 from aivo.catalog.presets import (
+    LYRICS_MARKER,
     PROMPT_MARKER,
     TEXT_PARAMS,
     FriendlyParams,
     Plan,
     describe,
+    lyrics_input,
     plan,
     render_workflow,
     rewrite_for,
@@ -26,6 +28,7 @@ from aivo.catalog.presets import (
     runs,
     text_params,
     workflow_params,
+    writes_lyrics,
 )
 from aivo.config import RuntimeSettings
 from aivo.context import AppContext
@@ -169,16 +172,48 @@ def work_spec(
     files = list(mf.files_for(variant, mode))
     fp = friendly_from_job(app, job)
     count = OutputSpec.model_validate(resolved["output"]).count
-    rid = rewrite_for(app.catalog, mf, mode, fp) if can_rewrite else None
+    # the language model writes a song's empty lyrics, or improves a description
+    lyrics = can_rewrite and writes_lyrics(app.catalog, mf, fp)
+    rid = None if lyrics else rewrite_for(app.catalog, mf, mode, fp) if can_rewrite else None
     # several results with improved descriptions: one result per run, each with its own description, so they
     # differ in more than the noise
     vary = bool(rid) and can_vary and can_batch and count > 1
     batches = [1] * count if vary else runs(mf, count) if can_batch else [resolved["params"].get("batch", 1)]
     seed = int(resolved["params"].get("seed") or resolved.get("seed") or 0)
-    used = prompts_used(app, job) if rid else []
+    used = prompts_used(app, job) if (rid or lyrics) else []
     rewrite: RewriteSpec | None = None
     texts: list[dict[str, Any]]
-    if rid and used and all(used[: len(batches)]) and len(used) >= (len(batches) if vary else 1):
+    if lyrics and used and len(used) >= len(batches) and all(used[: len(batches)]):
+        # written on an earlier attempt: sing the same words again
+        texts = [text_params(app.catalog, mf, fp, lyrics=used[i]) for i in range(len(batches))]
+    elif lyrics:
+        rw = app.catalog.rewriter
+        assert rw is not None and rw.lyrics is not None
+        texts = [text_params(app.catalog, mf, fp, lyrics=LYRICS_MARKER)] * len(batches)
+        have = {f.dest for f in files}
+        files = [f for f in rw.files if f.dest not in have] + files  # the language model first
+        seconds = float(OutputSpec.model_validate(resolved["output"]).duration_s or 60)
+        writers = [
+            render_workflow(
+                app.catalog.rewriter_workflow,
+                {
+                    **rw.params,
+                    **rw.lyrics.params,
+                    "text": lyrics_input(app.catalog, fp, seconds, k),
+                    "seed": (seed + k) % 2**32,
+                },
+            )
+            for k in range(len(batches) if can_vary else 1)  # each song its own lyrics
+        ]
+        rewrite = RewriteSpec(
+            workflow=writers[0],
+            more=writers[1:],
+            output_node=rw.output_node,
+            marker=LYRICS_MARKER,
+            fallback="[instrumental]",
+            files=[f.dest for f in rw.files],
+        )
+    elif rid and used and all(used[: len(batches)]) and len(used) >= (len(batches) if vary else 1):
         # improved on an earlier attempt: create with the same words again
         texts = [text_params(app.catalog, mf, fp, prompt=used[i if vary else 0]) for i in range(len(batches))]
     elif rid:
@@ -252,6 +287,66 @@ def _without_invented_text(text: str, original: str) -> str:
             continue
         keep.append(sentence)
     return " ".join(k for k in keep if k)
+
+
+_SECTION = re.compile(
+    r"^\[?\s*((?:final |last )?(?:intro|verse|pre-?chorus|chorus|post-?chorus|hook|refrain|bridge|interlude|"
+    r"breakdown|outro))(\s*\d+)?\s*\]?\s*:?$",
+    re.IGNORECASE,
+)
+_TAG = re.compile(r"^\[[^\]\n]{1,40}\]$")
+_NOT_SUNG = re.compile(r"^(?:title|song title|lyrics|song)\s*:", re.IGNORECASE)
+
+
+def accept_lyrics(
+    rw: Rewriter, text: str | None, *, adult: bool, original: str | None = None
+) -> tuple[str | None, str]:
+    """Lyrics the language model wrote, tidied, if they can be sung; else ``None`` and why not.
+
+    Kept: the lines and section tags ([Verse], [Chorus], ...). Dropped: titles, notes in parentheses, Markdown,
+    and lines that slipped into Chinese, Japanese or Korean when the description isn't in it.
+    """
+    lw = rw.lyrics
+    assert lw is not None
+    if not text:
+        return None, "the language model wrote nothing"
+    if "<think>" in text and "</think>" not in text:
+        return None, "the language model didn't finish"
+    t = _SPECIAL.sub("", _THINK.sub("", text))
+    foreign = original is not None and _CJK.search(original) is None
+    lines: list[str] = []
+    for raw in t.splitlines():
+        line = raw.strip().strip("*_#`>").strip().strip('"“”').strip()
+        if not line:
+            if lines and lines[-1]:
+                lines.append("")
+            continue
+        if _NOT_SUNG.match(line) or (line.startswith("(") and line.endswith(")")):
+            continue
+        if foreign and _CJK.search(line):
+            continue
+        m = _SECTION.match(line)
+        if m:
+            name = " ".join(w.capitalize() for w in m.group(1).replace("prechorus", "pre-chorus").split())
+            name = "-".join(part[:1].upper() + part[1:] for part in name.split("-"))
+            line = f"[{name}{m.group(2) or ''}]"
+        lines.append(line)
+    while lines and not lines[-1]:
+        lines.pop()
+    sung = [ln for ln in lines if ln and not _TAG.match(ln)]
+    if not sung or any(sung[0].lower().startswith(r) for r in rw.refusals):
+        return (None, "the language model declined") if sung else (None, "the language model wrote no lyrics")
+    if len(sung) < 2 or len(" ".join(sung)) < lw.min_chars:
+        return None, "the lyrics were too short"
+    out = "\n".join(lines)
+    if len(out) > lw.max_chars:  # end at a whole line, not on a section tag
+        cut = out[: lw.max_chars].rsplit("\n", 1)[0].rstrip().split("\n")
+        while cut and (not cut[-1] or _TAG.match(cut[-1])):
+            cut.pop()
+        out = "\n".join(cut)
+    if adult and minors_mentioned(out):
+        return None, "the lyrics broke the adult content rules"
+    return out, ""
 
 
 def accept_rewrite(

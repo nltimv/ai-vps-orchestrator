@@ -60,6 +60,12 @@ free. Stock changes a lot, which is why a job moves to the next bigger size when
     ACE-Step decides.
   - **Each song is made on its own** (one per run), so the songs of one creation differ in plan, key and
     tempo. These values come from your words, so they're never stored outside the sealed description.
+- **Describing a song.** ACE-Step was trained on short tag-like descriptions: genre, instruments, mood,
+  tempo, voice.
+  - Say what you want to hear. It doesn't understand "no …" reliably, and naming an instrument can bring it
+    in. For no vocals, switch on *Instrumental*.
+  - Names of games, films or artists mean nothing to it; describe their sound instead.
+  - Music-theory words (modes, modulations) have little effect; tempo and key are used (see above).
 - **Shape:** 9:16, 2:3, 3:4, 4:5, 1:1, 4:3, 3:2, 16:9 and 21:9.
 - **Look number:** with *Keep this look* on, type a number to repeat or share a look.
 
@@ -80,6 +86,12 @@ prompt in the form they were trained on. aivo does four things:
    - The improved text is shown on the creation's page (*Improved description*). It is sealed in
      the database like the description itself.
    - Edits and music use the words as written: an edit instruction isn't a picture description.
+   - **Lyrics:** a song with *Instrumental* off and the lyrics left empty gets lyrics from the same language
+     model: sections ([Verse], [Chorus], ...) sized to the song's length, in the description's language,
+     different for each song of a creation. ACE-Step only sings words it's given. aivo tidies and checks
+     them (the adult rules included); when they can't be used the song is made instrumental, and its log
+     says why. The song's page shows them (*Lyrics, written by AI*, *Start from these lyrics*), sealed like
+     the description.
    - Qwen3-4B is the same file Z-Image and FLUX.2 [klein] use as their text encoder (8 GB). Other
      engines download it once per worker, or once to the network volume.
 2. **Stronger engines and settings.**

@@ -86,3 +86,52 @@ def test_the_music_workflow_sets_every_input_comfyui_requires():
     assert set(enc["inputs"]) == ACE15_INPUTS  # and nothing it no longer takes (lyrics_strength)
     assert enc["inputs"]["keyscale"].endswith("minor") and enc["inputs"]["language"] == "en"
     assert pl.model.manifest.max_batch == 1  # one song per run: each its own plan, seed and key
+
+
+def test_the_music_workflow_samples_as_ace_step_15_was_trained():
+    """ACE-Step 1.5 takes timesteps 0..1 (ComfyUI: multiplier 1.0, shift 3; ModelSamplingAuraFlow in its own
+    templates). ModelSamplingSD3 sets a multiplier of 1000, right for ACE-Step 1.0: songs came out as a dull,
+    boomy drone (almost all their energy below 150 Hz, seen on RunPod)."""
+    wf = CAT.get("ace-step-15").workflows["t2m"]
+    [sampling] = [n for n in wf.values() if isinstance(n, dict) and "ModelSampling" in n.get("class_type", "")]
+    assert sampling["class_type"] == "ModelSamplingAuraFlow" and sampling["inputs"]["shift"] == 3.0
+
+
+def test_written_lyrics_are_tidied_or_refused():
+    from aivo.controller.jobspec import accept_lyrics
+
+    rw = CAT.rewriter
+    raw = (
+        "<think>\n\n</think>\n**Title: Summer Lights**\n\n**Verse 1:**\nWe run along the shore tonight\n"
+        '(soft synths come in)\nThe city hums in neon light\n\n\n\n## CHORUS\n"Hold on, hold on"\n'
+        "The night is ours until the dawn\n[pre-chorus]\nOne more time\n夏天的夜晚\n"
+    )
+    text, why = accept_lyrics(rw, raw, adult=False, original="upbeat synth-pop")
+    assert text == (
+        "[Verse 1]\nWe run along the shore tonight\nThe city hums in neon light\n\n[Chorus]\nHold on, hold on\n"
+        "The night is ours until the dawn\n[Pre-Chorus]\nOne more time"
+    ), text
+    assert accept_lyrics(rw, "I'm sorry, but I can't write that.", adult=False)[0] is None
+    assert accept_lyrics(rw, "[Verse]\nLa", adult=False)[1] == "the lyrics were too short"
+    assert accept_lyrics(rw, "<think>still thinking", adult=False)[0] is None
+    long = "[Verse]\n" + "\n".join(f"Line number {i} of a very long song that goes on" for i in range(200))
+    cut, _ = accept_lyrics(rw, long, adult=False)
+    assert cut is not None and len(cut) <= rw.lyrics.max_chars and cut.endswith("goes on")
+    teen = "[Verse]\nShe is only fifteen years old tonight\nDancing slowly in the dark"
+    assert accept_lyrics(rw, teen, adult=True)[0] is None  # the adult rules apply to lyrics too
+
+
+def test_written_lyrics_fit_the_song_and_are_asked_for_only_when_needed():
+    from aivo.catalog.music import lyrics_length
+    from aivo.catalog.presets import lyrics_input, writes_lyrics
+
+    assert "[Verse] of 4 lines" in lyrics_length(30) and "[Bridge]" not in lyrics_length(60)
+    assert "[Bridge]" in lyrics_length(120) and "3 minutes" in lyrics_length(180)
+    mf = CAT.get("ace-step-15").manifest
+    song = FriendlyParams(kind="music", prompt="upbeat synth-pop, female vocals")
+    assert writes_lyrics(CAT, mf, song)
+    assert not writes_lyrics(CAT, mf, song.model_copy(update={"instrumental": True}))
+    assert not writes_lyrics(CAT, mf, song.model_copy(update={"lyrics": "my own words"}))
+    text = lyrics_input(CAT, song, 30, version=1)
+    assert "song lyrics" in text and "about 30 seconds" in text and "Description: upbeat synth-pop" in text
+    assert "different from the obvious take" in text and "{length}" not in text

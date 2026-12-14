@@ -165,3 +165,22 @@ def music_meta(description: str, lyrics: str | None, instrumental: bool, seed: i
         "timesignature": _timesignature(text),
         "language": _language(sung) if sung else "unknown",
     }
+
+
+def lyrics_length(seconds: float) -> str:
+    """How much to write for a song of ``seconds`` (the lyrics writer's {length}): too many lines are rushed,
+    too few leave long stretches without singing."""
+    s = round(seconds)
+    if s <= 40:
+        return f"The song is about {s} seconds long: write one [Verse] of 4 lines and a [Chorus] of 4 lines."
+    if s <= 90:
+        return f"The song is about {s} seconds long: write [Verse], [Chorus], [Verse], [Chorus], 4 lines each."
+    if s <= 150:
+        return (
+            f"The song is about {s} seconds long: write [Verse], [Chorus], [Verse], [Chorus], [Bridge], [Chorus], "
+            "4 lines each."
+        )
+    return (
+        f"The song is about {round(s / 60)} minutes long: write [Verse], [Pre-Chorus], [Chorus], [Verse], "
+        "[Pre-Chorus], [Chorus], [Bridge], [Chorus], [Outro]: 4 lines each, 2 for the pre-chorus and outro."
+    )

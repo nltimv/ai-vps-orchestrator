@@ -48,8 +48,12 @@ function ItemView({ d }: { d: ItemDetail }) {
       model_id: (j.params.model_id as string) ?? j.model_id, ...extra } satisfies CreatePrefill });
   // made in a run of its own (its own description and look number): the same text and number make it again
   const ownRun = j.prompts_used.length > 1 && !!improved;
+  // a song without lyrics of its own: the language model wrote them (the "improved" text is its lyrics)
+  const written = j.kind === "music" && !!improved;
   const keepLook = () => remix(ownRun
-    ? { seed, prompt: improved ?? j.prompt, params: { ...j.params, enhance: false, count: 1 } }
+    ? written
+      ? { seed, lyrics: improved, params: { ...j.params, count: 1 } }
+      : { seed, prompt: improved ?? j.prompt, params: { ...j.params, enhance: false, count: 1 } }
     : { seed });
   const inCollections = (cols.data ?? []).filter((c) => d.collection_ids.includes(c.id));
   const afterDelete = () => {
@@ -100,7 +104,7 @@ function ItemView({ d }: { d: ItemDetail }) {
             <div className="text-xs uppercase tracking-wide text-muted">Description</div>
             <p className="mt-1 whitespace-pre-wrap text-sm">{j.prompt}</p>
           </div>
-          {improved && (
+          {improved && !written && (
             <details className="group" data-testid="improved">
               <summary className="cursor-pointer text-xs uppercase tracking-wide text-muted hover:text-[var(--text)]">
                 Improved description
@@ -116,6 +120,16 @@ function ItemView({ d }: { d: ItemDetail }) {
             <div>
               <div className="text-xs uppercase tracking-wide text-muted">Lyrics</div>
               <p className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap text-sm">{j.lyrics}</p>
+            </div>
+          )}
+          {written && (
+            <div data-testid="written-lyrics">
+              <div className="text-xs uppercase tracking-wide text-muted">Lyrics, written by AI</div>
+              <p className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap text-sm">{improved}</p>
+              <button type="button" className="mt-1 text-xs text-brand-500 hover:underline cursor-pointer"
+                onClick={() => remix({ seed: null, lyrics: improved })}>
+                Start from these lyrics
+              </button>
             </div>
           )}
           <dl className="grid grid-cols-2 gap-y-2 text-sm">
