@@ -48,6 +48,18 @@ free. Stock changes a lot, which is why a job moves to the next bigger size when
   5 of 16"), and so does one that fails partway.
 - **Length:** any length in whole seconds, from 2 s up to what the engine can do (8–10 s for videos), and
   10 s to 4 min for music.
+- **Songs: tempo, key and language.** ACE-Step 1.5 (in ComfyUI 0.32) needs a song's tempo, key, time
+  signature and the lyrics' language, and its language model plans the song around them. aivo has no fields
+  for them:
+  - **What the description says is used:** "90 bpm", "in D minor", "key of Eb", "waltz" or "3/4", "6/8".
+  - **Otherwise it guesses:**
+    - the tempo from the genre (house 124, drum and bass 174, lo-fi 80, ballad 70; 100 when it can't tell);
+    - minor for sad or dark moods, major for happy ones;
+    - otherwise a common key that differs per song.
+  - **The lyrics' language** is recognised for most languages; when it isn't clear (or for instrumentals),
+    ACE-Step decides.
+  - **Each song is made on its own** (one per run), so the songs of one creation differ in plan, key and
+    tempo. These values come from your words, so they're never stored outside the sealed description.
 - **Shape:** 9:16, 2:3, 3:4, 4:5, 1:1, 4:3, 3:2, 16:9 and 21:9.
 - **Look number:** with *Keep this look* on, type a number to repeat or share a look.
 
@@ -146,8 +158,16 @@ Off by default. Two switches are both needed, admins included: **Settings → Ad
   (22B transformer, Gemma 4 text encoder, separate video and audio VAEs), so it needs its own
   workflow. "Quick with sound" uses LTX-2 19B (public) meanwhile.
 - **Verify the newest workflows.** The workflow graphs follow ComfyUI's native nodes for each
-  model family. Confirm the node names for **ACE-Step 1.5** against the pinned ComfyUI version
-  before first use. Then try each engine once on RunPod with a low spending limit.
+  model family. A newer ComfyUI sometimes adds required inputs to a node, and then every job with that
+  workflow fails ("Required input is missing"). ComfyUI 0.32 did that to ACE-Step 1.5's text node (music)
+  and to `ImageScaleToTotalPixels` (picture edits).
+  - `scripts/check_comfyui_workflows.py` sends every workflow aivo renders to a real ComfyUI on the CPU,
+    with empty stand-ins for the model files, and lists what it refuses. No GPU is needed. How to run it is
+    at the top of the script.
+  - CI runs it (`.github/workflows/comfyui.yml`) whenever the catalog or the pinned ComfyUI version
+    (`COMFYUI_REF` in `worker/Dockerfile`) changes.
+  - It checks that ComfyUI accepts a workflow, not how good the result is: try each changed engine once on
+    RunPod with a low spending limit.
 - **Check licenses yourself.** Re-check each model card before any commercial use.
   FLUX.2 [dev] is personal/non-commercial only. LTX-2.x needs a paid license above $10M yearly
   revenue.

@@ -264,3 +264,23 @@ async def test_results_show_while_the_rest_is_made_and_stopping_keeps_them(env):
         assert done["error"].startswith(f"Stopped after {len(done['outputs'])} of 6")
         names = [o["url"] for o in done["outputs"]]
         assert len(set(names)) == len(names)
+
+
+async def test_each_song_is_its_own_run_with_its_own_key_kept_out_of_the_job_record(env):
+    """ACE-Step plans a song from the description, its tempo and key, and the run's seed: two songs in one run
+    would share the plan. Tempo, key and the lyrics' language come from the user's words, so like them they
+    aren't stored in the unencrypted job record."""
+    async with Harness(env) as h:
+        await h.setup_admin()
+        body = {"kind": "music", "prompt": "melancholic indie folk", "duration": "30s", "count": 2,
+                "lyrics": "I walk alone tonight, and the city sleeps without you"}  # fmt: skip
+        r = await h.client.post("/api/v1/jobs", json=body)
+        assert r.status_code == 201, r.text
+        done = await h.wait_job(r.json()["id"])
+        assert done["state"] == "succeeded" and len(done["outputs"]) == 2, done
+        runs = [h.runpod.workflows[done["id"]], *h.runpod.workflows[f"{done['id']}:more"]]
+        enc = [next(n for n in wf.values() if n["class_type"] == "TextEncodeAceStepAudio1.5")["inputs"] for wf in runs]
+        assert len(enc) == 2 and enc[0]["seed"] != enc[1]["seed"] and enc[0]["keyscale"] != enc[1]["keyscale"]
+        assert all(e["language"] == "en" and e["keyscale"].endswith("minor") for e in enc)
+        stored = (await h.sql("SELECT resolved::text FROM jobs WHERE id = :i", i=done["id"]))[0][0]
+        assert not any(f'"{k}"' in stored for k in ("bpm", "keyscale", "timesignature", "language")), stored

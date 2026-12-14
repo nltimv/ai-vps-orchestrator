@@ -1,0 +1,45 @@
+name: comfyui
+
+# Every workflow aivo sends, checked against the ComfyUI version the worker image pins: a newer ComfyUI adds
+# required node inputs now and then, and a workflow without one fails on every worker. No GPU needed.
+on:
+  pull_request:
+    paths:
+      - catalog/**
+      - worker/Dockerfile
+      - backend/src/aivo/catalog/**
+      - scripts/check_comfyui_workflows.py
+      - .github/workflows/comfyui.yml
+  push:
+    branches: [main]
+    paths:
+      - catalog/**
+      - worker/Dockerfile
+      - backend/src/aivo/catalog/**
+      - scripts/check_comfyui_workflows.py
+      - .github/workflows/comfyui.yml
+
+permissions:
+  contents: read
+
+jobs:
+  workflows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen
+      - name: ComfyUI as in the worker image (CPU)
+        run: |
+          ref="$(sed -n 's/^ARG COMFYUI_REF=//p' worker/Dockerfile)"
+          git clone --depth 1 --branch "$ref" https://github.com/comfyanonymous/ComfyUI.git "$RUNNER_TEMP/ComfyUI"
+          uv venv "$RUNNER_TEMP/comfy-venv" -p 3.12
+          VIRTUAL_ENV="$RUNNER_TEMP/comfy-venv" uv pip install torch torchvision torchaudio \
+            --index-url https://download.pytorch.org/whl/cpu
+          VIRTUAL_ENV="$RUNNER_TEMP/comfy-venv" uv pip install -r "$RUNNER_TEMP/ComfyUI/requirements.txt"
+      - name: check every workflow
+        run: >-
+          AIVO_MEDIA_KEKS=x uv run python scripts/check_comfyui_workflows.py
+          "$RUNNER_TEMP/ComfyUI" "$RUNNER_TEMP/comfy-venv/bin/python" "$RUNNER_TEMP/comfy-work"
