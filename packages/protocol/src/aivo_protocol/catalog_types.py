@@ -250,6 +250,18 @@ class ModelManifest(BaseModel):
         return {vendor for v in self.variants for vendor in v.vendors}
 
 
+class LyricsWriting(BaseModel):
+    """``lyrics`` in ``catalog/rewriting.yaml``: a song whose lyrics are left empty (and that isn't instrumental)
+    gets lyrics from the same language model, written from the description."""
+
+    instructions: str  # {length} is filled in: which sections, from the song's length
+    params: dict[str, Any] = Field(default_factory=dict)  # over Rewriter.params: more tokens, no repetition penalty
+    # several songs in one creation: each gets its own lyrics, steered by the next of these (cycling)
+    variations: list[str] = Field(default_factory=lambda: [""])
+    min_chars: int = 40  # of sung words
+    max_chars: int = 3000
+
+
 class Rewriter(BaseModel):
     """``catalog/rewriting.yaml``: the language model that improves descriptions, and its instructions."""
 
@@ -265,3 +277,4 @@ class Rewriter(BaseModel):
     # several results in one creation: each gets its own description, steered by the next of these (the first
     # is the plain take), so they differ in more than the noise
     variations: list[str] = Field(default_factory=lambda: [""])
+    lyrics: LyricsWriting | None = None  # writes lyrics for songs that have none

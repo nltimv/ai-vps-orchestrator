@@ -96,6 +96,14 @@ class MockEngine:
         )
         m = re.search(r"Description: (.*)", text)
         desc = (m.group(1) if m else text).strip().rstrip(".")
+        if "song lyrics" in text:  # asked to write a song's lyrics
+            other = "clearly different from the obvious take" in text
+            theme = "the long road home" if other else "a summer night"
+            return (
+                f"<think>\n\n</think>\n\n**Title: {theme.title()}**\n\n[Verse]\nWe are dancing through {theme}\n"
+                "Every light is calling out our names\n\n[Chorus]\nHold on, hold on, the night is young\n"
+                f"Sing it loud, sing {theme} into the sun"
+            )
         steer = re.search(r"different from the obvious take: ([^,.]*)", text)  # a version steered another way
         return (
             f"<think>\n\n</think>\n\n{desc[:1].upper()}{desc[1:]}, shown in rich detail: a clear subject, "

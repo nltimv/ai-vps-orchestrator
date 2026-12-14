@@ -12,7 +12,7 @@ from typing import Any
 from pydantic import BaseModel, Field, field_validator
 
 from aivo.catalog.loader import Catalog, CatalogError, CatalogModel
-from aivo.catalog.music import MUSIC_META, music_meta
+from aivo.catalog.music import MUSIC_META, lyrics_length, music_meta
 from aivo_protocol.catalog_types import ASPECT_RATIO, MAX_COUNT, Aspect, Kind, Mode, ModelManifest, Quality, Variant
 from aivo_protocol.worker_api import OutputSpec
 
@@ -30,6 +30,7 @@ REFERENCE_INPUT_NAME = "reference.png"
 TEXT_PARAMS = ("prompt", "negative", "tags", "lyrics", *MUSIC_META)  # a song's tempo, key, ... come from them too
 # Stands in for the description in a workflow until the worker has improved it (see ``RewriteSpec``).
 PROMPT_MARKER = "@@aivo:prompt@@"
+LYRICS_MARKER = "@@aivo:lyrics@@"  # where the worker puts the lyrics the language model wrote
 
 
 class FriendlyParams(BaseModel):
@@ -179,10 +180,13 @@ def with_prefix(mf: ModelManifest, prompt: str) -> str:
     return f"{mf.prompt_prefix}, {prompt}" if mf.prompt_prefix else prompt
 
 
-def text_params(catalog: Catalog, mf: ModelManifest, p: FriendlyParams, *, prompt: str | None = None) -> dict[str, Any]:
+def text_params(
+    catalog: Catalog, mf: ModelManifest, p: FriendlyParams, *, prompt: str | None = None, lyrics: str | None = None
+) -> dict[str, Any]:
     """The workflow parameters that hold the user's words (``TEXT_PARAMS``).
 
-    ``prompt`` replaces the description (an improved one, or ``PROMPT_MARKER``).
+    ``prompt`` replaces the description (an improved one, or ``PROMPT_MARKER``); ``lyrics`` a song's empty
+    lyrics (written ones, or ``LYRICS_MARKER``).
     """
     full = with_prefix(mf, describe(catalog, mf, p) if prompt is None else prompt)
     negative = mf.defaults.get("negative", "")
@@ -191,9 +195,39 @@ def text_params(catalog: Catalog, mf: ModelManifest, p: FriendlyParams, *, promp
     out: dict[str, Any] = {"prompt": full, "negative": negative}
     if mf.kind == "music":
         out["tags"] = full
-        lyrics = (p.lyrics or "").strip()
-        out["lyrics"] = "[instrumental]" if (p.instrumental or not lyrics) else lyrics
+        own = (p.lyrics or "").strip()
+        out["lyrics"] = "[instrumental]" if p.instrumental else own or lyrics or "[instrumental]"
     return out
+
+
+def writes_lyrics(catalog: Catalog, mf: ModelManifest, p: FriendlyParams) -> bool:
+    """Whether the language model writes this song's lyrics: it has vocals and the user left the lyrics empty."""
+    rw = catalog.rewriter
+    return (
+        mf.kind == "music"
+        and mf.supports.lyrics
+        and not p.instrumental
+        and not (p.lyrics or "").strip()
+        and rw is not None
+        and rw.lyrics is not None
+    )
+
+
+def lyrics_input(catalog: Catalog, p: FriendlyParams, seconds: float, version: int = 0) -> str:
+    """What the language model reads to write a song's lyrics. ``version``: which song of the creation."""
+    rw = catalog.rewriter
+    assert rw is not None and rw.lyrics is not None
+    lw = rw.lyrics
+    hint = lw.variations[version % len(lw.variations)] if lw.variations else ""
+    style = ""
+    if p.style and p.style in catalog.styles:
+        style = f"Style: {catalog.styles[p.style].label}\n"
+    return rw.template.format(
+        instructions=lw.instructions.strip().replace("{length}", lyrics_length(seconds)),
+        variation=f"\n{hint}" if hint else "",
+        style=style,
+        description=p.prompt.strip(),
+    )
 
 
 def rewrite_for(catalog: Catalog, mf: ModelManifest, mode: str, p: FriendlyParams) -> str | None:

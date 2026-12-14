@@ -118,6 +118,10 @@ def test_minor_words_and_ages_are_caught_without_flagging_adults():
         "minderjarige",
         "loli",
         "a 16-year-old",
+        "she is only fifteen years old",  # spelled out (lyrics the language model writes, too)
+        "a sixteen-year-old",
+        "zestien jaar oud",
+        "een vijftienjarige",
     ):
         assert minors_mentioned(text), text
     for text in (
@@ -129,6 +133,10 @@ def test_minor_words_and_ages_are_caught_without_flagging_adults():
         "adult couple",
         "steenbok in the desert",
         "kitten",
+        "for two years we danced",
+        "twenty years old",
+        "eighteen years old",
+        "sweet sixteen candles",
     ):
         assert minors_mentioned(text) is None, text
 

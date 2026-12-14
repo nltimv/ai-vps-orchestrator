@@ -66,6 +66,9 @@ def workflows(cat: Catalog) -> list[tuple[str, dict[str, Any]]]:
     if cat.rewriter:
         params = {**cat.rewriter.params, "text": "a fox", "seed": 1}
         out.append(("description improver", render_workflow(cat.rewriter_workflow, params)))
+        if cat.rewriter.lyrics:
+            params = {**params, **cat.rewriter.lyrics.params}
+            out.append(("lyrics writer", render_workflow(cat.rewriter_workflow, params)))
     return out
 
 

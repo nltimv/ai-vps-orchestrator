@@ -86,6 +86,12 @@ prompt in the form they were trained on. aivo does four things:
    - The improved text is shown on the creation's page (*Improved description*). It is sealed in
      the database like the description itself.
    - Edits and music use the words as written: an edit instruction isn't a picture description.
+   - **Lyrics:** a song with *Instrumental* off and the lyrics left empty gets lyrics from the same language
+     model: sections ([Verse], [Chorus], ...) sized to the song's length, in the description's language,
+     different for each song of a creation. ACE-Step only sings words it's given. aivo tidies and checks
+     them (the adult rules included); when they can't be used the song is made instrumental, and its log
+     says why. The song's page shows them (*Lyrics, written by AI*, *Start from these lyrics*), sealed like
+     the description.
    - Qwen3-4B is the same file Z-Image and FLUX.2 [klein] use as their text encoder (8 GB). Other
      engines download it once per worker, or once to the network volume.
 2. **Stronger engines and settings.**
