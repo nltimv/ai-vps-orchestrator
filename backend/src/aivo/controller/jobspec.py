@@ -12,6 +12,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aivo.catalog.music import music_meta
 from aivo.catalog.presets import (
     PROMPT_MARKER,
     TEXT_PARAMS,
@@ -204,10 +205,15 @@ def work_spec(
         )
     else:
         texts = [text_params(app.catalog, mf, fp)] * len(batches)
-    workflows = [
-        render_workflow(cm.workflows[mode], {**resolved["params"], **texts[i], "batch": n, "seed": (seed + i) % 2**32})
-        for i, n in enumerate(batches)
-    ]
+
+    def run_params(i: int, n: int) -> dict[str, Any]:
+        run_seed = (seed + i) % 2**32
+        out = {**resolved["params"], **texts[i], "batch": n, "seed": run_seed}
+        if mf.kind == "music":  # each song its own tempo and key (from the user's words, so made here)
+            out.update(music_meta(describe(app.catalog, mf, fp), fp.lyrics, fp.instrumental, run_seed))
+        return out
+
+    workflows = [render_workflow(cm.workflows[mode], run_params(i, n)) for i, n in enumerate(batches)]
     return WorkSpec(
         job_id=str(job.id),
         model_id=job.model_id,

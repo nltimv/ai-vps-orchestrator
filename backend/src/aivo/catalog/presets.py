@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import BaseModel, Field, field_validator
 
 from aivo.catalog.loader import Catalog, CatalogError, CatalogModel
+from aivo.catalog.music import MUSIC_META, music_meta
 from aivo_protocol.catalog_types import ASPECT_RATIO, MAX_COUNT, Aspect, Kind, Mode, ModelManifest, Quality, Variant
 from aivo_protocol.worker_api import OutputSpec
 
@@ -26,7 +27,7 @@ FALLBACK_AREA = 1024 * 1024
 REFERENCE_INPUT_NAME = "reference.png"
 # Parameters that hold the user's words. They're left out of ``jobs.resolved`` (which isn't encrypted)
 # and rebuilt from the sealed description when a worker fetches the job.
-TEXT_PARAMS = ("prompt", "negative", "tags", "lyrics")
+TEXT_PARAMS = ("prompt", "negative", "tags", "lyrics", *MUSIC_META)  # a song's tempo, key, ... come from them too
 # Stands in for the description in a workflow until the worker has improved it (see ``RewriteSpec``).
 PROMPT_MARKER = "@@aivo:prompt@@"
 
@@ -254,6 +255,7 @@ def workflow_params(
         params["sound"] = pl.output.with_audio
     if mf.kind == "music":
         params["duration"] = pl.output.duration_s
+        params.update(music_meta(describe(catalog, mf, p), p.lyrics, p.instrumental, seed))
     if catalog.mode_needs_reference(pl.mode):
         params["reference_image"] = REFERENCE_INPUT_NAME
     return params
